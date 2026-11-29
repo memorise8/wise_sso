@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import hmac
+import json
+import re
 import secrets
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Literal, NoReturn, Protocol
 from urllib.parse import urlencode
 from uuid import uuid4
 
 import structlog
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from wiseacct_sso.domain.auth import PasswordAuthFailure, PasswordAuthReason, normalize_email
 from wiseacct_sso.domain.external_accounts import is_expired
-from wiseacct_sso.domain.oauth import OAuthProvider
+from wiseacct_sso.domain.oauth import OAuthProfile, OAuthProvider
 from wiseacct_sso.domain.oidc import (
     OidcIdentity,
     has_required_role,
@@ -27,6 +30,7 @@ from wiseacct_sso.domain.oidc import (
     verify_pkce,
 )
 from wiseacct_sso.domain.users import Role
+from wiseacct_sso.infrastructure.mail import MailService
 from wiseacct_sso.infrastructure.oauth_providers import (
     OAuthProviderClient,
     OAuthProviderConfig,
@@ -43,6 +47,8 @@ from wiseacct_sso.infrastructure.oidc_state import (
     OidcAuthorizationTransactionStore,
     OidcProviderStateCreateInput,
     OidcProviderStateStore,
+    OidcSocialEmailProofStore,
+    oidc_secret_digest,
 )
 from wiseacct_sso.infrastructure.oidc_tokens import (
     OidcAccessTokenCreateInput,
@@ -70,11 +76,17 @@ from wiseacct_sso.persistence.admin_user_detail import (
 from wiseacct_sso.persistence.database import Database, database_only_transaction
 from wiseacct_sso.persistence.models import UserStatus as PersistenceUserStatus
 from wiseacct_sso.persistence.models import utc_now_ms
-from wiseacct_sso.persistence.oidc import OidcIdentityStore, OidcUserRecord, iter_admin_access_users
+from wiseacct_sso.persistence.oidc import (
+    OidcIdentityStore,
+    OidcUserRecord,
+    SocialSignupConflict,
+    iter_admin_access_users,
+)
 from wiseacct_sso.persistence.stores import (
     AuditEventInsert,
     AuditStore,
     FailedLoginStore,
+    OAuthProfileRecord,
     PasswordAuthStore,
     PasswordCredentialRecord,
 )
@@ -124,6 +136,11 @@ class AuthorizationResult:
     redirect_url: str
     session_token: str | None = field(default=None, repr=False)
     session_max_age: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class SocialSignupRequired:
+    email: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,7 +208,7 @@ class OidcServiceError(Exception):
 
 
 class OidcService:
-    """OIDC provider service with no legacy token or account-creation side effects."""
+    """OIDC provider service with explicitly enabled customer signup."""
 
     def __init__(
         self,
@@ -208,6 +225,8 @@ class OidcService:
         provider_config: ProviderConfigResolver | None = None,
         oauth_client: OAuthClientProvider | None = None,
         redis: RedisProvider | None = None,
+        signup_mail: MailService | None = None,
+        signup_origin: str | None = None,
         client_rate_limit_window_seconds: int = 60,
         client_rate_limit_max_requests: int = 20,
         access_token_ttl_seconds: int = 300,
@@ -230,6 +249,8 @@ class OidcService:
         self._provider_config = provider_config
         self._oauth_client = oauth_client
         self._redis = redis
+        self._signup_mail = signup_mail
+        self._signup_origin = signup_origin
         self._client_rate_limit_window_seconds = client_rate_limit_window_seconds
         self._client_rate_limit_max_requests = client_rate_limit_max_requests
         self._access_token_ttl_seconds = access_token_ttl_seconds
@@ -650,7 +671,7 @@ class OidcService:
         state: str,
         browser_binding: str,
         context: OidcRequestContext,
-    ) -> AuthorizationResult:
+    ) -> AuthorizationResult | SocialSignupRequired:
         provider_state = await self._provider_states.consume_for_provider(
             state, provider, browser_binding
         )
@@ -674,17 +695,42 @@ class OidcService:
                 "temporarily_unavailable", "OAuth provider is unavailable", status_code=503
             ) from None
 
-        consumed = await self._transactions.consume(
-            provider_state.transaction_id, browser_binding=browser_binding
-        )
-        if consumed is None or consumed != transaction:
-            raise OidcServiceError("invalid_request", "Invalid login transaction")
         async with self._database().connection() as connection:
             user_id = await self._identities.find_existing_social_user_id(
                 connection,
                 provider=profile.provider,
                 provider_user_id=profile.provider_user_id,
             )
+        signup_enabled = (
+            not transaction.admin_browser
+            and self._client(transaction.client_id).allow_social_signup
+            and self._redis is not None
+            and self._signup_mail is not None
+        )
+        needs_email = user_id is None
+        if signup_enabled and user_id is not None:
+            async with self._database().connection() as connection:
+                needs_email = (
+                    await self._identities.can_verify_social_email(
+                        connection, user_id=user_id, now=utc_now_ms()
+                    )
+                    is not None
+                )
+        if signup_enabled and needs_email and self._redis is not None:
+            ttl = (transaction.expires_at_epoch_ms - self._clock_ms()) // 1000
+            if ttl <= 0 or not await self._redis().set_if_absent(
+                self._signup_key(provider_state.transaction_id),
+                json.dumps(asdict(profile)).encode(),
+                ttl,
+            ):
+                raise OidcServiceError("invalid_request", "Invalid signup transaction")
+            return SocialSignupRequired(profile.email)
+
+        consumed = await self._transactions.consume(
+            provider_state.transaction_id, browser_binding=browser_binding
+        )
+        if consumed is None or consumed != transaction:
+            raise OidcServiceError("invalid_request", "Invalid login transaction")
         if user_id is None:
             await self._write_failure_audit(
                 event_type="oidc_authorize",
@@ -701,6 +747,112 @@ class OidcService:
             context,
             login_method="oauth",
             provider=provider,
+        )
+
+    @staticmethod
+    def _signup_key(transaction_id: str) -> bytes:
+        return b"wiseacct:oidc:social-signup:" + oidc_secret_digest(transaction_id).encode()
+
+    async def _signup_profile(
+        self, transaction_id: str, browser_binding: str, csrf_token: str
+    ) -> tuple[OidcAuthorizationTransaction, OAuthProfile]:
+        transaction = await self._bound_transaction(transaction_id, browser_binding)
+        if (
+            self._redis is None
+            or transaction.admin_browser
+            or not transaction.csrf_matches(csrf_token)
+            or not self._client(transaction.client_id).allow_social_signup
+        ):
+            raise OidcServiceError("invalid_request", "Invalid signup transaction")
+        raw = await self._redis().get_raw(self._signup_key(transaction_id))
+        if raw is None:
+            raise OidcServiceError("invalid_request", "Signup request expired")
+        return transaction, OAuthProfile(**json.loads(raw))
+
+    async def send_social_signup_email(
+        self, *, transaction_id: str, browser_binding: str, csrf_token: str, email: str
+    ) -> None:
+        transaction, _ = await self._signup_profile(transaction_id, browser_binding, csrf_token)
+        email = normalize_email(email)
+        if len(email) > 254 or re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) is None:
+            raise OidcServiceError("invalid_request", "이메일 주소를 확인해 주세요.")
+        if self._redis is None or self._signup_mail is None or self._signup_origin is None:
+            raise OidcServiceError(
+                "temporarily_unavailable", "Signup mail unavailable", status_code=503
+            )
+        ttl = (transaction.expires_at_epoch_ms - self._clock_ms()) // 1000
+        if ttl <= 0:
+            raise OidcServiceError("invalid_request", "Signup request expired")
+        redis = self._redis()
+        for key in (
+            self._signup_key(transaction_id) + b":send",
+            b"wiseacct:oidc:signup-mail:" + oidc_secret_digest(email).encode(),
+        ):
+            if await redis.increment_with_ttl(key, 600) > 3:
+                raise OidcServiceError(
+                    "invalid_request", "인증 메일 요청 횟수를 초과했습니다.", status_code=429
+                )
+        token = await OidcSocialEmailProofStore(redis).create(
+            signup_id=transaction_id,
+            browser_binding=browser_binding,
+            email=email,
+            ttl_seconds=ttl,
+        )
+        query = urlencode({"transaction": transaction_id, "token": token})
+        await self._signup_mail.send_email_verification(
+            to=email, verification_url=f"{self._signup_origin}/oauth2/social-signup/confirm?{query}"
+        )
+
+    async def confirm_social_signup(
+        self,
+        *,
+        transaction_id: str,
+        browser_binding: str,
+        csrf_token: str,
+        token: str,
+        context: OidcRequestContext,
+    ) -> AuthorizationResult:
+        transaction, profile = await self._signup_profile(
+            transaction_id, browser_binding, csrf_token
+        )
+        if self._redis is None:
+            raise OidcServiceError("temporarily_unavailable", "Signup unavailable", status_code=503)
+        email = await OidcSocialEmailProofStore(self._redis()).consume(
+            token,
+            signup_id=transaction_id,
+            browser_binding=browser_binding,
+        )
+        if (
+            email is None
+            or await self._transactions.consume(transaction_id, browser_binding=browser_binding)
+            != transaction
+        ):
+            raise OidcServiceError(
+                "invalid_request", "인증 요청이 만료되었거나 이미 처리되었습니다."
+            )
+        try:
+            async with self._database().engine.begin() as connection:
+                user_id = await self._identities.enroll_verified_social_user(
+                    connection,
+                    profile=OAuthProfileRecord(
+                        profile.provider,
+                        profile.provider_user_id,
+                        profile.email,
+                        False,
+                        profile.name,
+                        profile.profile_url,
+                    ),
+                    email=email,
+                    now=utc_now_ms(),
+                )
+        except (IntegrityError, SocialSignupConflict):
+            raise OidcServiceError("invalid_request", "가입 요청을 다시 시작해 주세요.") from None
+        if user_id is None:
+            raise OidcServiceError(
+                "access_denied", "기존 로그인 방법으로 먼저 로그인해 주세요.", status_code=403
+            )
+        return await self._complete_authorization(
+            user_id, transaction, context, login_method="oauth", provider=profile.provider
         )
 
     async def provider_error(

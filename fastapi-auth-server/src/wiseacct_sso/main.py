@@ -272,6 +272,8 @@ def create_runtime_app() -> FastAPI:
             provider_config=lambda provider: oidc_provider_config_for(settings, provider),
             oauth_client=runtime_oauth_client,
             redis=runtime_redis,
+            signup_mail=mail_service,
+            signup_origin=settings.oidc_public_origin,
         )
         invitation_service = EmployeeInvitationService(
             database=runtime_database,
@@ -286,6 +288,7 @@ def create_runtime_app() -> FastAPI:
         oidc_app = build_oidc_app(
             service=oidc_service,
             portal_service=oidc_service,
+            signup_service=oidc_service,
             admin_services=phase6_services,
             invitation_service=invitation_service,
             public_origin=settings.oidc_public_origin,

@@ -760,7 +760,14 @@ class SecurityHeadersMiddleware:
                 for name, value in _SECURITY_HEADERS.items():
                     if (
                         name == "content-security-policy"
-                        and scope.get("path") == "/oauth2/login"
+                        and (
+                            scope.get("path") == "/oauth2/login"
+                            or (
+                                scope.get("path") == "/oauth2/social-signup/confirm"
+                                and scope.get("method") == "GET"
+                                and headers.get("referrer-policy") == "origin"
+                            )
+                        )
                         and self.oidc_form_action_sources
                     ):
                         value = value.replace(
@@ -777,6 +784,20 @@ class SecurityHeadersMiddleware:
                         "/oauth2/invitations/accept",
                     }:
                         value = "same-origin"
+                    if (
+                        name == "referrer-policy"
+                        and headers.get(name) == "origin"
+                        and (
+                            scope.get("path") == "/oauth2/social-signup/confirm"
+                            or scope.get("path")
+                            in {
+                                "/oauth2/providers/google/callback",
+                                "/oauth2/providers/naver/callback",
+                                "/oauth2/providers/kakao/callback",
+                            }
+                        )
+                    ):
+                        value = "origin"
                     headers[name] = (
                         "default-src 'none'"
                         if asset_redirect and name == "content-security-policy"

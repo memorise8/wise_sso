@@ -525,6 +525,9 @@ class Settings(BaseSettings):
     naver_client_id: str | None = Field(default=None, validation_alias="NAVER_CLIENT_ID")
     naver_client_secret: str | None = Field(default=None, validation_alias="NAVER_CLIENT_SECRET")
     naver_redirect_uri: NonEmptyString = Field(validation_alias="NAVER_REDIRECT_URI")
+    kakao_request_account_email: bool = Field(
+        default=False, validation_alias="KAKAO_REQUEST_ACCOUNT_EMAIL"
+    )
     kakao_client_id: str | None = Field(default=None, validation_alias="KAKAO_CLIENT_ID")
     kakao_client_secret: str | None = Field(default=None, validation_alias="KAKAO_CLIENT_SECRET")
     kakao_redirect_uri: NonEmptyString = Field(validation_alias="KAKAO_REDIRECT_URI")

@@ -29,6 +29,7 @@ from wiseacct_sso.infrastructure.oidc_state import (
     OidcAuthorizationTransactionStore,
     OidcProviderStateCreateInput,
     OidcProviderStateStore,
+    OidcSocialEmailProofStore,
     oidc_authorization_code_key,
     oidc_provider_state_key,
     oidc_transaction_key,
@@ -487,3 +488,47 @@ def test_oidc_id_token_carries_account_type_and_external_expiry(
     employee = claims("employee", None)
     assert employee["account_type"] == "employee" and "account_expires_at" not in employee
     assert "account_type" not in claims(None, None)
+
+
+@pytest.mark.anyio
+async def test_social_email_proof_is_bound_and_single_use() -> None:
+    redis = FakeRedis()
+    store = OidcSocialEmailProofStore(redis)
+    token = await store.create(
+        signup_id="pending-signup",
+        browser_binding="same-browser",
+        email="customer@example.test",
+        ttl_seconds=60,
+    )
+    assert tuple(redis.ttls.values()) == (60,)
+    assert (
+        await store.consume(token, signup_id="other-signup", browser_binding="same-browser") is None
+    )
+    assert (
+        await store.consume(token, signup_id="pending-signup", browser_binding="other-browser")
+        is None
+    )
+    assert (
+        await store.consume(token, signup_id="pending-signup", browser_binding="same-browser")
+        == "customer@example.test"
+    )
+    assert (
+        await store.consume(token, signup_id="pending-signup", browser_binding="same-browser")
+        is None
+    )
+
+
+def test_social_signup_only_accepts_explicit_customer_fantra_policy() -> None:
+    assert OidcClientPolicy.model_validate(client_json()).allow_social_signup is False
+    with pytest.raises(ValueError, match="customer-only FANTRA"):
+        OidcClientPolicy.model_validate(client_json(allowSocialSignup=True))
+
+    policy = OidcClientPolicy.model_validate(
+        client_json(
+            allowSocialSignup=True,
+            allowedUserTypes=["CUSTOMER"],
+            requiredRoles=[{"serviceKey": "fantra", "name": "user"}],
+            groupsServiceKeys=["fantra"],
+        )
+    )
+    assert policy.allow_social_signup

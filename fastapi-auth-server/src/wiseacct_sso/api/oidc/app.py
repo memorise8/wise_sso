@@ -24,6 +24,7 @@ from wiseacct_sso.application.oidc import (
     OidcRequestContext,
     OidcService,
     OidcServiceError,
+    SocialSignupRequired,
     TokenExchangeInput,
     TokenResponse,
     UserInfo,
@@ -113,7 +114,7 @@ class OidcHttpService(Protocol):
         state: str,
         browser_binding: str,
         context: OidcRequestContext,
-    ) -> AuthorizationResult: ...
+    ) -> AuthorizationResult | SocialSignupRequired: ...
 
     async def provider_error(
         self,
@@ -137,6 +138,22 @@ class OidcHttpService(Protocol):
     ) -> None: ...
 
 
+class OidcSignupHttpService(Protocol):
+    async def send_social_signup_email(
+        self, *, transaction_id: str, browser_binding: str, csrf_token: str, email: str
+    ) -> None: ...
+
+    async def confirm_social_signup(
+        self,
+        *,
+        transaction_id: str,
+        browser_binding: str,
+        csrf_token: str,
+        token: str,
+        context: OidcRequestContext,
+    ) -> AuthorizationResult: ...
+
+
 def build_oidc_app(
     *,
     service: OidcHttpService,
@@ -145,6 +162,7 @@ def build_oidc_app(
     static_root: Path | None = None,
     invitation_service: EmployeeInvitationService | None = None,
     portal_service: OidcService | None = None,
+    signup_service: OidcSignupHttpService | None = None,
     admin_services: Phase6Services | None = None,
     service_auth: ServiceClientAuth | None = None,
     service_invitations: ServiceInvitationService | None = None,
@@ -356,7 +374,7 @@ def build_oidc_app(
             transaction = provider_state_transaction_id(state)
             if transaction is None:
                 raise ParseError("invalid provider state")
-            binding, _ = _transaction_cookies(request, transaction)
+            binding, csrf = _transaction_cookies(request, transaction)
             if not binding:
                 raise ParseError("missing browser binding")
             provider_error = values.get("error")
@@ -392,6 +410,66 @@ def build_oidc_app(
             return error_response
         if transaction is None:
             raise RuntimeError("OIDC provider callback completed without a transaction")
+        if isinstance(result, SocialSignupRequired):
+            if not csrf:
+                return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
+            return _social_signup_page(transaction, csrf, email=result.email or "")
+        response = RedirectResponse(result.redirect_url, status_code=303)
+        _set_session_cookie(response, result)
+        _clear_transaction_cookies(response, transaction)
+        return response
+
+    @app.post("/oauth2/social-signup/email", include_in_schema=False)
+    async def social_signup_email(request: Request) -> Response:
+        if signup_service is None:
+            return _login_error_page("가입 서비스를 사용할 수 없습니다.", 404)
+        try:
+            transaction, binding, csrf, email = await _social_signup_form(request, origin, "email")
+            await signup_service.send_social_signup_email(
+                transaction_id=transaction, browser_binding=binding, csrf_token=csrf, email=email
+            )
+        except ParseError:
+            return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
+        except OidcServiceError as error:
+            return _login_error_page(error.description, error.status_code)
+        return HTMLResponse(
+            '<!doctype html><html lang="ko"><meta charset="utf-8">'
+            "<title>이메일 확인</title><h1>확인 메일을 보냈습니다</h1>"
+            "<p>가입을 시작한 브라우저에서 메일의 링크를 열어 주세요.</p></html>"
+        )
+
+    @app.get("/oauth2/social-signup/confirm", include_in_schema=False)
+    async def social_signup_confirmation_page(request: Request) -> Response:
+        try:
+            values = _query(request, allowed=frozenset({"transaction", "token"}))
+            required = _required_fields(values, ("transaction", "token"))
+            transaction = _bounded(required["transaction"], 512)
+            token = _bounded(required["token"], 512)
+            binding, csrf = _transaction_cookies(request, transaction)
+            if not binding or not csrf:
+                raise ParseError("missing signup cookies")
+        except ParseError:
+            return _login_error_page("가입을 시작한 브라우저에서 링크를 열어 주세요.", 400)
+        # GET only renders confirmation so scanners cannot consume a proof.
+        return _social_signup_page(transaction, csrf, token=token)
+
+    @app.post("/oauth2/social-signup/confirm", include_in_schema=False)
+    async def social_signup_confirm(request: Request) -> Response:
+        if signup_service is None:
+            return _login_error_page("가입 서비스를 사용할 수 없습니다.", 404)
+        try:
+            transaction, binding, csrf, token = await _social_signup_form(request, origin, "token")
+            result = await signup_service.confirm_social_signup(
+                transaction_id=transaction,
+                browser_binding=binding,
+                csrf_token=csrf,
+                token=token,
+                context=_context(request),
+            )
+        except ParseError:
+            return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
+        except OidcServiceError as error:
+            return _login_error_page(error.description, error.status_code)
         response = RedirectResponse(result.redirect_url, status_code=303)
         _set_session_cookie(response, result)
         _clear_transaction_cookies(response, transaction)
@@ -735,6 +813,50 @@ def _render_login(
         .replace("{{PROVIDER_BLOCK}}", provider_block)
     )
     return HTMLResponse(rendered, status_code=status_code)
+
+
+async def _social_signup_form(
+    request: Request, origin: str, field: str
+) -> tuple[str, str, str, str]:
+    _require_origin(request, origin)
+    fields = ("transaction", "csrf_token", field)
+    values = _required_fields(await _form(request, allowed=frozenset(fields)), fields)
+    transaction = _bounded(values["transaction"], 512)
+    csrf = _bounded(values["csrf_token"], 512)
+    binding, cookie_csrf = _transaction_cookies(request, transaction)
+    if not binding or cookie_csrf != csrf:
+        raise ParseError("invalid signup browser binding")
+    return transaction, binding, csrf, _bounded(values[field], 512)
+
+
+def _social_signup_page(
+    transaction: str, csrf: str, *, email: str = "", token: str | None = None
+) -> HTMLResponse:
+    if token is None:
+        action = "email"
+        title = "이메일 주소 확인"
+        field = (
+            '<label>이메일 <input type="email" name="email" required '
+            f'value="{html.escape(email, quote=True)}"></label>'
+        )
+        button = "확인 메일 보내기"
+    else:
+        action = "confirm"
+        title = "이메일 인증 완료"
+        field = f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
+        button = "인증하고 계속하기"
+    return HTMLResponse(
+        '<!doctype html><html lang="ko"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<link rel="stylesheet" href="/assets/auth.css?v=20261126a">'
+        f'<title>{title}</title><main class="auth-shell">'
+        f'<section class="auth-panel"><h1>{title}</h1>'
+        f'<form method="post" action="/oauth2/social-signup/{action}">'
+        f'<input type="hidden" name="transaction" value="{html.escape(transaction, quote=True)}">'
+        f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
+        f'{field}<button type="submit">{button}</button></form></section></main></html>',
+        headers={"referrer-policy": "origin"},
+    )
 
 
 def _login_error_page(message: str, status_code: int) -> HTMLResponse:
