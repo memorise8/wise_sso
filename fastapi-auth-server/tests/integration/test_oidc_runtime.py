@@ -788,26 +788,25 @@ async def test_verified_social_signup_links_customer_and_preserves_privileged_us
         return OAuthProfileRecord(provider, f"{unique}-{suffix}", None, False, "Customer", None)
 
     async with database.engine.connect() as connection, connection.begin() as transaction:
-        customer = await identities.enroll_verified_social_user(
+        enrollment = await identities.enroll_verified_social_user(
             connection,
             profile=profile("kakao", "new"),
             email=email,
             now=now,
         )
-        assert customer is not None
+        assert enrollment is not None
+        customer, created = enrollment
+        assert created
         record = await identities.lock_user(connection, user_id=customer)
         assert record is not None and record.email_verified and record.email == email
         assert record.user_type == "CUSTOMER"
         assert ("fantra", "user") in {(role.service_key, role.name) for role in record.roles}
-        assert (
-            await identities.enroll_verified_social_user(
-                connection,
-                profile=profile("naver", "link"),
-                email=email,
-                now=now,
-            )
-            == customer
-        )
+        assert await identities.enroll_verified_social_user(
+            connection,
+            profile=profile("naver", "link"),
+            email=email,
+            now=now,
+        ) == (customer, False)
         assert (
             await identities.find_existing_social_user_id(
                 connection,
@@ -848,6 +847,53 @@ async def test_verified_social_signup_links_customer_and_preserves_privileged_us
             )
             is None
         )
+        second = await identities.enroll_verified_social_user(
+            connection,
+            profile=profile("google", "second"),
+            email=f"oidc-other-{unique}@integration.invalid",
+            now=now,
+        )
+        assert second is not None
+        other, created = second
+        assert created and other != customer
+        assert not await identities.link_social_provider(
+            connection, user_id=other, profile=profile("naver", "link"), now=now
+        )
+        owner = await identities.lock_user(connection, user_id=customer)
+        assert owner is not None
+        assert (
+            await identities.unlink_social_provider(
+                connection, user=owner, provider="naver", active_providers=("kakao", "naver")
+            )
+            == "unlinked"
+        )
+        assert (
+            await identities.unlink_social_provider(
+                connection, user=owner, provider="kakao", active_providers=("kakao", "naver")
+            )
+            == "last_method"
+        )
+        assert (
+            await identities.unlink_social_provider(
+                connection, user=owner, provider="naver", active_providers=("kakao", "naver")
+            )
+            == "not_linked"
+        )
+        assert await identities.link_social_provider(
+            connection, user_id=other, profile=profile("naver", "link"), now=now
+        )
+        assert (
+            await identities.find_existing_social_user_id(
+                connection, provider="naver", provider_user_id=f"{unique}-link"
+            )
+            == other
+        )
+        assert (
+            await identities.find_existing_social_user_id(
+                connection, provider="kakao", provider_user_id=f"{unique}-new"
+            )
+            == customer
+        )
         count = (
             await connection.execute(
                 select(func.count())
@@ -855,7 +901,7 @@ async def test_verified_social_signup_links_customer_and_preserves_privileged_us
                 .where(SocialAccount.c.userId == customer)
             )
         ).scalar_one()
-        assert count == 2
+        assert count == 1
         await transaction.rollback()
     await database.close()
 

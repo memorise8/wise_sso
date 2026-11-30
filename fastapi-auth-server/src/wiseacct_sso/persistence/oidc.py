@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 
-from sqlalchemy import insert, select, text, update
+from sqlalchemy import delete, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from wiseacct_sso.persistence.models import (
@@ -157,7 +157,7 @@ class OidcIdentityStore:
         profile: OAuthProfileRecord,
         email: str,
         now: datetime,
-    ) -> str | None:
+    ) -> tuple[str, bool] | None:
         # Serialize competing confirmations for the same email, including first signup.
         await connection.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:email, 0))"),
@@ -185,7 +185,7 @@ class OidcIdentityStore:
                 .where(User.c.id == linked)
                 .values(email=email, emailVerified=True, updatedAt=now)
             )
-            return linked
+            return linked, False
         if owner is None:
             created = await OAuthIdentityStore().resolve_or_create(
                 connection,
@@ -202,7 +202,7 @@ class OidcIdentityStore:
             )
             if created.email != email:
                 raise SocialSignupConflict()
-            return created.id
+            return created.id, True
         user = await self.lock_user(connection, user_id=str(owner))
         if (
             user is None
@@ -225,7 +225,7 @@ class OidcIdentityStore:
                 createdAt=now,
             )
         )
-        return user.id
+        return user.id, False
 
     async def can_verify_social_email(
         self, connection: AsyncConnection, *, user_id: str, now: datetime
@@ -247,6 +247,75 @@ class OidcIdentityStore:
             select(SocialAccount.c.id).where(SocialAccount.c.userId == user_id).limit(2)
         )
         return user if password.scalar_one_or_none() is None and len(socials.all()) == 1 else None
+
+    async def social_providers(self, connection: AsyncConnection, user_id: str) -> tuple[str, ...]:
+        rows = await connection.execute(
+            select(SocialAccount.c.provider)
+            .where(SocialAccount.c.userId == user_id)
+            .distinct()
+            .order_by(SocialAccount.c.provider)
+        )
+        return tuple(rows.scalars())
+
+    async def link_social_provider(
+        self,
+        connection: AsyncConnection,
+        *,
+        user_id: str,
+        profile: OAuthProfileRecord,
+        now: datetime,
+    ) -> bool:
+        owner = await self.find_existing_social_user_id(
+            connection,
+            provider=profile.provider,
+            provider_user_id=profile.provider_user_id,
+        )
+        if owner is not None:
+            return owner == user_id
+        if profile.provider in await self.social_providers(connection, user_id):
+            return False
+        await connection.execute(
+            insert(SocialAccount).values(
+                id=application_uuid(),
+                userId=user_id,
+                provider=profile.provider,
+                providerUserId=profile.provider_user_id,
+                providerEmail=profile.email,
+                createdAt=now,
+            )
+        )
+        return True
+
+    async def unlink_social_provider(
+        self,
+        connection: AsyncConnection,
+        *,
+        user: OidcUserRecord,
+        provider: str,
+        active_providers: tuple[str, ...],
+    ) -> Literal["unlinked", "not_linked", "last_method"]:
+        providers = await self.social_providers(connection, user.id)
+        if provider not in providers:
+            return "not_linked"
+        credential = (
+            await connection.execute(
+                select(PasswordCredential.c.id).where(
+                    PasswordCredential.c.userId == user.id,
+                    PasswordCredential.c.email == user.email,
+                )
+            )
+        ).scalar_one_or_none()
+        if credential is None and not any(
+            other != provider and other in active_providers for other in providers
+        ):
+            return "last_method"
+        await connection.execute(
+            delete(SocialAccount).where(
+                SocialAccount.c.userId == user.id,
+                SocialAccount.c.provider == provider,
+            )
+        )
+        return "unlinked"
 
     async def _with_roles(self, connection: AsyncConnection, user: object) -> OidcUserRecord:
         typed = cast(_OidcUserRow, user)

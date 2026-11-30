@@ -832,7 +832,7 @@ class OidcService:
             )
         try:
             async with self._database().engine.begin() as connection:
-                user_id = await self._identities.enroll_verified_social_user(
+                enrollment = await self._identities.enroll_verified_social_user(
                     connection,
                     profile=OAuthProfileRecord(
                         profile.provider,
@@ -847,10 +847,32 @@ class OidcService:
                 )
         except (IntegrityError, SocialSignupConflict):
             raise OidcServiceError("invalid_request", "가입 요청을 다시 시작해 주세요.") from None
-        if user_id is None:
+        if enrollment is None:
             raise OidcServiceError(
                 "access_denied", "기존 로그인 방법으로 먼저 로그인해 주세요.", status_code=403
             )
+        user_id, created = enrollment
+        if created and self._sessions is not None:
+            ttl = (transaction.expires_at_epoch_ms - self._clock_ms()) // 1000
+            if ttl > 0:
+                now = self._clock_ms() // 1000
+                async with self._database().engine.begin() as connection:
+                    user = await self._identities.lock_user(connection, user_id=user_id)
+                    identity, _ = self._eligible_identity(user, self._client(transaction.client_id))
+                    if user is None or identity is None:
+                        raise OidcServiceError("access_denied", "가입 계정을 확인할 수 없습니다.")
+                    session_token = await self._sessions.create(user.id, user.session_version, now)
+                pending = json.dumps([asdict(transaction), profile.provider]).encode()
+                if not await self._redis().set_if_absent(
+                    self._account_welcome_key(session_token), pending, ttl
+                ):
+                    await self._sessions.revoke(session_token)
+                    raise OidcServiceError(
+                        "temporarily_unavailable", "가입을 계속할 수 없습니다.", status_code=503
+                    )
+                return AuthorizationResult(
+                    "/oauth2/account", session_token, SSO_SESSION_TTL_SECONDS
+                )
         return await self._complete_authorization(
             user_id, transaction, context, login_method="oauth", provider=profile.provider
         )
@@ -1140,6 +1162,224 @@ class OidcService:
             session_token=prepared_session,
             session_max_age=SSO_SESSION_TTL_SECONDS if prepared_session is not None else 0,
         )
+
+    async def _account_session(
+        self, token: str | None, csrf: str | None = None, *, mutation: bool = False
+    ) -> SsoSession:
+        session = await self._sessions.get(token) if self._sessions is not None else None
+        if session is None:
+            raise OidcServiceError(
+                "login_required", "서비스에서 먼저 로그인해 주세요.", status_code=401
+            )
+        if mutation and (csrf is None or not hmac.compare_digest(session.csrf, csrf)):
+            raise OidcServiceError("invalid_request", "요청을 확인할 수 없습니다.")
+        if mutation and self._clock_ms() // 1000 - session.auth_time > 300:
+            raise OidcServiceError(
+                "login_required", "기존 로그인 방법으로 다시 인증해 주세요.", status_code=401
+            )
+        return session
+
+    async def _account_user(
+        self, connection: AsyncConnection, session: SsoSession
+    ) -> OidcUserRecord:
+        user = await self._identities.lock_user(connection, user_id=session.user_id)
+        if (
+            user is None
+            or user.status != PersistenceUserStatus.ACTIVE
+            or not user.email_verified
+            or not user.email
+            or user.session_version != session.version
+            or is_expired(user.account_expires_at, utc_now_ms())
+        ):
+            raise OidcServiceError("login_required", "계정 세션이 만료되었습니다.", status_code=401)
+        return user
+
+    @staticmethod
+    def _account_welcome_key(token: str) -> bytes:
+        return b"wiseacct:oidc:signup-welcome:" + oidc_secret_digest(token).encode()
+
+    async def _has_account_welcome(self, token: str | None) -> bool:
+        return (
+            token is not None
+            and self._redis is not None
+            and await self._redis().get_raw(self._account_welcome_key(token)) is not None
+        )
+
+    async def account_social_methods(self, token: str | None) -> tuple[str, tuple[str, ...], bool]:
+        session = await self._account_session(token)
+        async with self._database().engine.begin() as connection:
+            user = await self._account_user(connection, session)
+            providers = await self._identities.social_providers(connection, user.id)
+        return session.csrf, providers, await self._has_account_welcome(token)
+
+    async def continue_social_signup(
+        self, token: str | None, csrf: str, context: OidcRequestContext
+    ) -> AuthorizationResult:
+        session = await self._account_session(token, csrf, mutation=True)
+        if token is None or self._redis is None:
+            raise OidcServiceError("invalid_request", "가입 요청이 만료됐습니다.")
+        raw = await self._redis().consume(self._account_welcome_key(token))
+        if raw is None:
+            raise OidcServiceError("invalid_request", "가입 요청이 만료됐습니다.")
+        values, provider = json.loads(raw)
+        values["scopes"] = tuple(values["scopes"])
+        transaction = OidcAuthorizationTransaction(**values)
+        if (
+            transaction.expires_at_epoch_ms <= self._clock_ms()
+            or not self._client(transaction.client_id).allow_social_signup
+        ):
+            raise OidcServiceError("invalid_request", "가입 요청이 만료됐습니다.")
+        return await self._complete_authorization(
+            session.user_id,
+            transaction,
+            context,
+            login_method="oauth",
+            provider=provider,
+            existing_session=session,
+        )
+
+    @staticmethod
+    def _account_link_key(state: str) -> bytes:
+        return b"wiseacct:oidc:account-link:" + oidc_secret_digest(state).encode()
+
+    async def start_account_link(
+        self,
+        token: str | None,
+        csrf: str,
+        provider: OAuthProvider,
+    ) -> str:
+        session = await self._account_session(token, csrf, mutation=True)
+        if self._redis is None or token is None:
+            raise OidcServiceError(
+                "temporarily_unavailable", "연결을 시작할 수 없습니다.", status_code=503
+            )
+        config = self._resolve_provider_config(provider)
+        async with self._database().engine.begin() as connection:
+            await self._account_user(connection, session)
+        state = "link." + secrets.token_urlsafe(32)
+        record = json.dumps([provider, oidc_secret_digest(token)]).encode()
+        if not await self._redis().set_if_absent(self._account_link_key(state), record, 300):
+            raise OidcServiceError(
+                "temporarily_unavailable", "연결을 시작할 수 없습니다.", status_code=503
+            )
+        return authorization_url(config, state)
+
+    async def finish_account_link(
+        self,
+        token: str | None,
+        provider: OAuthProvider,
+        state: str,
+        code: str | None,
+        context: OidcRequestContext,
+    ) -> None:
+        session = await self._account_session(token)
+        if (
+            self._redis is None
+            or token is None
+            or self._clock_ms() // 1000 - session.auth_time > 300
+        ):
+            raise OidcServiceError("invalid_request", "연결 요청이 만료됐습니다.")
+        expected = json.dumps([provider, oidc_secret_digest(token)]).encode()
+        if await self._redis().consume_if_exact(self._account_link_key(state), expected) is None:
+            raise OidcServiceError("invalid_request", "연결 요청이 만료됐습니다.")
+        if not code or self._oauth_client is None:
+            raise OidcServiceError("access_denied", "소셜 인증이 완료되지 않았습니다.")
+        try:
+            profile = await self._oauth_client().fetch_profile(
+                provider,
+                self._resolve_provider_config(provider),
+                code,
+            )
+        except OAuthProviderInvalidResponseError:
+            raise OidcServiceError(
+                "access_denied", "소셜 계정 정보를 확인할 수 없습니다."
+            ) from None
+        except OAuthProviderInfrastructureError:
+            raise OidcServiceError(
+                "temporarily_unavailable",
+                "소셜 인증을 일시적으로 사용할 수 없습니다.",
+                status_code=503,
+            ) from None
+        try:
+            async with self._database().engine.begin() as connection:
+                user = await self._account_user(connection, session)
+                linked = await self._identities.link_social_provider(
+                    connection,
+                    user_id=user.id,
+                    profile=OAuthProfileRecord(
+                        profile.provider,
+                        profile.provider_user_id,
+                        profile.email,
+                        False,
+                        profile.name,
+                        profile.profile_url,
+                    ),
+                    now=utc_now_ms(),
+                )
+                if not linked:
+                    raise OidcServiceError(
+                        "access_denied",
+                        "이미 연결된 로그인입니다. 기존 연결을 먼저 확인해 주세요.",
+                        status_code=409,
+                    )
+                await self._create_audit(
+                    connection,
+                    event_type="oidc_social_link",
+                    outcome="success",
+                    user_id=user.id,
+                    client_id="sso",
+                    reason_code=None,
+                    context=context,
+                    provider=provider,
+                )
+        except IntegrityError:
+            raise OidcServiceError(
+                "access_denied",
+                "이미 연결된 로그인입니다. 기존 계정에서 먼저 해제해 주세요.",
+                status_code=409,
+            ) from None
+
+    async def unlink_account_social(
+        self,
+        token: str | None,
+        csrf: str,
+        provider: OAuthProvider,
+        active_providers: tuple[str, ...],
+        context: OidcRequestContext,
+    ) -> None:
+        session = await self._account_session(token, csrf, mutation=True)
+        if await self._has_account_welcome(token):
+            raise OidcServiceError("invalid_request", "가입을 완료한 뒤 연결을 해제해 주세요.")
+        async with self._database().engine.begin() as connection:
+            user = await self._account_user(connection, session)
+            result = await self._identities.unlink_social_provider(
+                connection,
+                user=user,
+                provider=provider,
+                active_providers=active_providers,
+            )
+            if result == "last_method":
+                raise OidcServiceError(
+                    "invalid_request",
+                    "마지막 로그인 방법은 해제할 수 없습니다. 다른 로그인 방법을 먼저 연결해 주세요.",
+                    status_code=409,
+                )
+            if result == "not_linked":
+                raise OidcServiceError(
+                    "invalid_request",
+                    "이미 해제됐거나 연결된 로그인 방법이 없습니다.",
+                    status_code=409,
+                )
+            await self._create_audit(
+                connection,
+                event_type="oidc_social_unlink",
+                outcome="success",
+                user_id=user.id,
+                client_id="sso",
+                reason_code=None,
+                context=context,
+                provider=provider,
+            )
 
     async def session_logout_token(self, token: str | None) -> str | None:
         session = await self._sessions.get(token) if self._sessions is not None else None

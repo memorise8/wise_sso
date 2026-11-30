@@ -289,6 +289,7 @@ def create_runtime_app() -> FastAPI:
             service=oidc_service,
             portal_service=oidc_service,
             signup_service=oidc_service,
+            account_service=oidc_service,
             admin_services=phase6_services,
             invitation_service=invitation_service,
             public_origin=settings.oidc_public_origin,
