@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from httpx import Response
 from pytest import CaptureFixture
 
+from wiseacct_sso.api.middleware import SecurityHeadersMiddleware
 from wiseacct_sso.api.oidc import build_oidc_app
 from wiseacct_sso.application.oidc import (
     AuthorizationRequest,
@@ -15,6 +16,7 @@ from wiseacct_sso.application.oidc import (
     AuthorizationStart,
     OidcRequestContext,
     OidcServiceError,
+    SocialSignupRequired,
     TokenExchangeInput,
     TokenResponse,
     UserInfo,
@@ -89,7 +91,7 @@ class FakeOidcService:
         state: str,
         browser_binding: str,
         context: OidcRequestContext,
-    ) -> AuthorizationResult:
+    ) -> AuthorizationResult | SocialSignupRequired:
         del context
         assert (provider, code, state, browser_binding) == (
             "google",
@@ -469,3 +471,87 @@ def test_unknown_oidc_paths_and_methods_keep_isolated_error_contract() -> None:
     assert method.status_code == 405
     assert missing.json()["error"] == method.json()["error"] == "invalid_request"
     assert missing.headers["cache-control"] == method.headers["cache-control"] == "no-store"
+
+
+def test_social_signup_needs_same_browser_and_explicit_confirmation() -> None:
+    class SignupService(FakeOidcService):
+        sent = False
+        confirmed = False
+
+        async def provider_callback(self, **kwargs: object) -> SocialSignupRequired:
+            return SocialSignupRequired("customer@example.test")
+
+        async def send_social_signup_email(self, **kwargs: str) -> None:
+            assert kwargs["email"] == "customer@example.test"
+            assert kwargs["browser_binding"] == "binding-1"
+            self.sent = True
+
+        async def confirm_social_signup(self, **kwargs: object) -> AuthorizationResult:
+            assert self.sent and kwargs["token"] == "email-proof"
+            self.confirmed = True
+            return AuthorizationResult("https://client.example.test/callback?code=oidc-code")
+
+    service = SignupService()
+    app = build_oidc_app(
+        service=service,
+        signup_service=service,
+        public_origin=PUBLIC_ORIGIN,
+        providers=("google",),
+    )
+    client = TestClient(
+        SecurityHeadersMiddleware(app, oidc_form_action_sources=("https://client.example.test",)),
+        base_url=PUBLIC_ORIGIN,
+        follow_redirects=False,
+    )
+    _authorize(client)
+    signup = client.get(
+        "/oauth2/providers/google/callback",
+        params={"code": "provider-code", "state": PROVIDER_STATE},
+    )
+    assert signup.status_code == 200
+    assert signup.headers["referrer-policy"] == "origin"
+    assert 'value="customer@example.test"' in signup.text
+    assert "location" not in signup.headers
+    assert not service.confirmed
+    form = {"transaction": TRANSACTION, "csrf_token": "csrf-1"}
+    assert (
+        client.post(
+            "/oauth2/social-signup/email",
+            data={**form, "email": "customer@example.test"},
+            headers={"Origin": PUBLIC_ORIGIN},
+        ).status_code
+        == 200
+    )
+    assert service.sent
+    params = {"transaction": TRANSACTION, "token": "email-proof"}
+    other = TestClient(
+        SecurityHeadersMiddleware(app, oidc_form_action_sources=("https://client.example.test",)),
+        base_url=PUBLIC_ORIGIN,
+    )
+    assert other.get("/oauth2/social-signup/confirm", params=params).status_code == 400
+    confirm = client.get("/oauth2/social-signup/confirm", params=params)
+    assert confirm.status_code == 200
+    assert confirm.headers["referrer-policy"] == "origin"
+    assert (
+        "form-action 'self' https://client.example.test;"
+        in confirm.headers["content-security-policy"]
+    )
+    assert "form-action 'self';" in signup.headers["content-security-policy"]
+    assert not service.confirmed
+    assert (
+        client.post(
+            "/oauth2/social-signup/confirm",
+            data={**form, "token": "email-proof"},
+            headers={"Origin": "https://other.example.test"},
+        ).status_code
+        == 400
+    )
+    assert not service.confirmed
+    completed = client.post(
+        "/oauth2/social-signup/confirm",
+        data={**form, "token": "email-proof"},
+        headers={"Origin": PUBLIC_ORIGIN},
+    )
+    assert completed.status_code == 303
+    assert completed.headers["location"].endswith("?code=oidc-code")
+    assert service.confirmed

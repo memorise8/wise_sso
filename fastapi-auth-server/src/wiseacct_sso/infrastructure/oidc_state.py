@@ -415,6 +415,59 @@ class OidcAuthorizationTransactionStore:
         raise OidcStateCreationError()
 
 
+class OidcSocialEmailProofStore:
+    """Single-use email proof tied to the browser and its social signup attempt."""
+
+    def __init__(self, redis: _RedisState) -> None:
+        self._redis = redis
+
+    async def create(
+        self,
+        *,
+        signup_id: str,
+        browser_binding: str,
+        email: str,
+        ttl_seconds: int,
+    ) -> str:
+        if not 0 < ttl_seconds <= OIDC_TRANSACTION_TTL_SECONDS:
+            raise ValueError("Email proof must expire within the OIDC transaction lifetime")
+        raw = _serialize(
+            {
+                "signupId": signup_id,
+                "bindingHash": oidc_secret_digest(browser_binding),
+                "email": email,
+            }
+        )
+        for _ in range(_MAX_GENERATION_ATTEMPTS):
+            token = _random_token(secrets.token_bytes)
+            if await self._redis.set_if_absent(self._key(token), raw, ttl_seconds):
+                return token
+        raise OidcStateCreationError()
+
+    async def consume(self, token: str, *, signup_id: str, browser_binding: str) -> str | None:
+        if _TRANSACTION_ID.fullmatch(token) is None:
+            return None
+        key = self._key(token)
+        raw = await self._redis.get_raw(key)
+        record = _object(raw) if raw is not None else None
+        if raw is None or record is None or record.get("signupId") != signup_id:
+            return None
+        binding_hash = _nonempty(record.get("bindingHash"))
+        email = _nonempty(record.get("email"))
+        if (
+            not binding_hash
+            or not email
+            or not hmac.compare_digest(binding_hash, oidc_secret_digest(browser_binding))
+        ):
+            return None
+        consumed = await self._redis.consume_if_exact(key, raw)
+        return email if consumed is not None else None
+
+    @staticmethod
+    def _key(token: str) -> bytes:
+        return b"wiseacct:oidc:social-email-proof:" + oidc_secret_digest(token).encode("ascii")
+
+
 def provider_state_transaction_id(state: str) -> str | None:
     """Recover the cookie-selector transaction id; the Redis record remains authoritative."""
 

@@ -21,17 +21,22 @@ import pytest
 from dotenv import dotenv_values
 from sqlalchemy import delete, func, insert, select, update
 
+from wiseacct_sso.infrastructure.oidc_state import OidcSocialEmailProofStore
+from wiseacct_sso.infrastructure.redis import RedisOptions, RedisStateStore
 from wiseacct_sso.persistence.database import Database
 from wiseacct_sso.persistence.models import (
     AuditLog,
     PasswordCredential,
     RefreshToken,
     Role,
+    SocialAccount,
     User,
     UserRole,
     UserStatus,
     utc_now_ms,
 )
+from wiseacct_sso.persistence.oidc import OidcIdentityStore
+from wiseacct_sso.persistence.stores import OAuthProfileRecord
 
 ENABLED = os.getenv("WISEACCT_OIDC_RUNTIME_INTEGRATION") == "1"
 DATABASE_URL = os.getenv("WISEACCT_OIDC_RUNTIME_DATABASE_URL", "")
@@ -533,6 +538,7 @@ async def test_oidc_password_code_token_userinfo_and_revocation_runtime(
                 "email": email,
                 "email_verified": True,
                 "name": "OIDC Runtime User",
+                "account_type": "employee",
                 "groups": [f"{profile.required_service}:{profile.required_role}"],
             }
 
@@ -769,3 +775,106 @@ async def test_oidc_password_code_token_userinfo_and_revocation_runtime(
     )
     for sensitive in (PASSWORD, CLIENT_SECRET, VERIFIER, *observed_tokens):
         assert sensitive not in serialized_audits
+
+
+async def test_verified_social_signup_links_customer_and_preserves_privileged_users() -> None:
+    database = Database(DATABASE_URL)
+    identities = OidcIdentityStore()
+    unique = uuid4().hex
+    email = f"oidc-social-{unique}@integration.invalid"
+    now = utc_now_ms()
+
+    def profile(provider: str, suffix: str) -> OAuthProfileRecord:
+        return OAuthProfileRecord(provider, f"{unique}-{suffix}", None, False, "Customer", None)
+
+    async with database.engine.connect() as connection, connection.begin() as transaction:
+        customer = await identities.enroll_verified_social_user(
+            connection,
+            profile=profile("kakao", "new"),
+            email=email,
+            now=now,
+        )
+        assert customer is not None
+        record = await identities.lock_user(connection, user_id=customer)
+        assert record is not None and record.email_verified and record.email == email
+        assert record.user_type == "CUSTOMER"
+        assert ("fantra", "user") in {(role.service_key, role.name) for role in record.roles}
+        assert (
+            await identities.enroll_verified_social_user(
+                connection,
+                profile=profile("naver", "link"),
+                email=email,
+                now=now,
+            )
+            == customer
+        )
+        assert (
+            await identities.find_existing_social_user_id(
+                connection,
+                provider="naver",
+                provider_user_id=f"{unique}-link",
+            )
+            == customer
+        )
+
+        await connection.execute(
+            update(User).where(User.c.id == customer).values(userType="EMPLOYEE")
+        )
+        denied = profile("naver", "employee")
+        assert (
+            await identities.enroll_verified_social_user(
+                connection, profile=denied, email=email, now=now
+            )
+            is None
+        )
+
+        await connection.execute(
+            update(User).where(User.c.id == customer).values(userType="CUSTOMER")
+        )
+        admin_role_id = (
+            await connection.execute(
+                select(Role.c.id).where(Role.c.serviceKey == "sso", Role.c.name == "admin")
+            )
+        ).scalar_one()
+        await connection.execute(
+            insert(UserRole).values(id=uuid4().hex, userId=customer, roleId=admin_role_id)
+        )
+        assert (
+            await identities.enroll_verified_social_user(
+                connection,
+                profile=profile("naver", "admin"),
+                email=email,
+                now=now,
+            )
+            is None
+        )
+        count = (
+            await connection.execute(
+                select(func.count())
+                .select_from(SocialAccount)
+                .where(SocialAccount.c.userId == customer)
+            )
+        ).scalar_one()
+        assert count == 2
+        await transaction.rollback()
+    await database.close()
+
+
+async def test_oidc_social_email_proof_expires_and_rejects_replay() -> None:
+    redis = RedisStateStore.from_options(RedisOptions(url=REDIS_URL))
+    await redis.start()
+    try:
+        proofs = OidcSocialEmailProofStore(redis)
+        binding = {"signup_id": f"test-{RUN_ID}", "browser_binding": "test-browser"}
+        email = "oidc-redis-proof@integration.invalid"
+        expired = await proofs.create(**binding, email=email, ttl_seconds=1)
+        await asyncio.sleep(1.1)
+        assert await proofs.consume(expired, **binding) is None
+
+        token = await proofs.create(**binding, email=email, ttl_seconds=30)
+        results = await asyncio.gather(
+            proofs.consume(token, **binding), proofs.consume(token, **binding)
+        )
+        assert results.count(email) == results.count(None) == 1
+    finally:
+        await redis.close()

@@ -191,6 +191,9 @@ def provider_config_for(settings: Settings, provider: OAuthProvider) -> OAuthPro
             settings.naver_redirect_uri,
             "email profile",
         )
+    kakao_scope = "profile_nickname profile_image"
+    if settings.kakao_request_account_email:
+        kakao_scope = "profile_nickname,profile_image,account_email"
     return OAuthProviderConfig(
         "https://kauth.kakao.com/oauth/authorize",
         "https://kauth.kakao.com/oauth/token",
@@ -198,7 +201,7 @@ def provider_config_for(settings: Settings, provider: OAuthProvider) -> OAuthPro
         _required(settings.kakao_client_id, "KAKAO_CLIENT_ID"),
         _required(settings.kakao_client_secret, "KAKAO_CLIENT_SECRET"),
         settings.kakao_redirect_uri,
-        "profile_nickname profile_image",
+        kakao_scope,
     )
 
 

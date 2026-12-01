@@ -118,6 +118,7 @@ class OidcClientPolicy(BaseModel):
     allowed_user_types: (
         tuple[Literal["EMPLOYEE", "CUSTOMER", "EXTERNAL", "UNCLASSIFIED"], ...] | None
     ) = Field(default=None, alias="allowedUserTypes", min_length=1, max_length=4)
+    allow_social_signup: bool = Field(default=False, alias="allowSocialSignup", strict=True)
     sso_auto_login: bool = Field(default=False, alias="ssoAutoLogin", strict=True)
     require_pkce: bool = Field(default=True, alias="requirePkce")
     allowed_scopes: tuple[NonEmptyString, ...] = Field(
@@ -167,6 +168,12 @@ class OidcClientPolicy(BaseModel):
 
     @model_validator(mode="after")
     def validate_role_projection(self) -> Self:
+        if self.allow_social_signup and (
+            self.allowed_user_types != ("CUSTOMER",)
+            or {(role.service_key, role.name) for role in self.required_roles}
+            != {("fantra", "user")}
+        ):
+            raise ValueError("Social signup requires a customer-only FANTRA user client")
         projected = set(self.groups_service_keys)
         if any(role.service_key not in projected for role in self.required_roles):
             raise ValueError("requiredRoles service keys must be included in groupsServiceKeys")

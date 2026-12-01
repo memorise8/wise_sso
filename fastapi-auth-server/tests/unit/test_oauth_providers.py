@@ -61,6 +61,21 @@ def test_provider_authorization_contract(
     }
 
 
+def test_kakao_email_scope_requires_explicit_configuration(synthetic_settings: Settings) -> None:
+    settings = _oauth_settings(synthetic_settings).model_copy(
+        update={"kakao_request_account_email": True}
+    )
+    config = provider_config_for(settings, "kakao")
+    query = parse_qs(urlsplit(authorization_url(config, "opaque-state")).query)
+
+    assert query["scope"] == ["profile_nickname,profile_image,account_email"]
+    profile = normalize_profile(
+        "kakao", {"id": "k", "kakao_account": {"email": "person@example.com"}}
+    )
+    assert profile.email == "person@example.com"
+    assert profile.email_verified is False
+
+
 def test_authorization_url_matches_node_url_search_params_set_edge_encoding() -> None:
     config = OAuthProviderConfig(
         authorize_endpoint=("https://e.test/auth?x=~&client_id=old&x=2&client_id=again#"),

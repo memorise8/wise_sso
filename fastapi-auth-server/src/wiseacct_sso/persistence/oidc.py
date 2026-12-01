@@ -7,11 +7,24 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol, cast
 
-from sqlalchemy import select, text
+from sqlalchemy import insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from wiseacct_sso.persistence.models import Role, SocialAccount, User, UserRole, UserStatus
-from wiseacct_sso.persistence.stores import RoleAssignment
+from wiseacct_sso.persistence.models import (
+    PasswordCredential,
+    Role,
+    SocialAccount,
+    User,
+    UserRole,
+    UserStatus,
+    application_uuid,
+)
+from wiseacct_sso.persistence.stores import (
+    DEFAULT_ROLE,
+    OAuthIdentityStore,
+    OAuthProfileRecord,
+    RoleAssignment,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +91,10 @@ async def iter_admin_access_users(
             )
 
 
+class SocialSignupConflict(Exception):
+    """Account state changed while resolving a confirmed signup."""
+
+
 class OidcIdentityStore:
     """Read OIDC identities without creating or linking accounts."""
 
@@ -132,6 +149,104 @@ class OidcIdentityStore:
             )
         ).one_or_none()
         return None if row is None else str(row.userId)
+
+    async def enroll_verified_social_user(
+        self,
+        connection: AsyncConnection,
+        *,
+        profile: OAuthProfileRecord,
+        email: str,
+        now: datetime,
+    ) -> str | None:
+        # Serialize competing confirmations for the same email, including first signup.
+        await connection.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:email, 0))"),
+            {"email": email},
+        )
+        linked = await self.find_existing_social_user_id(
+            connection, provider=profile.provider, provider_user_id=profile.provider_user_id
+        )
+        owner = (
+            await connection.execute(select(User.c.id).where(User.c.email == email))
+        ).scalar_one_or_none()
+        credential_owner = (
+            await connection.execute(
+                select(PasswordCredential.c.userId).where(PasswordCredential.c.email == email)
+            )
+        ).scalar_one_or_none()
+        if credential_owner is not None and credential_owner != owner:
+            return None
+        if linked is not None:
+            user = await self.can_verify_social_email(connection, user_id=linked, now=now)
+            if user is None or owner not in (None, linked) or user.email not in (None, email):
+                return None
+            await connection.execute(
+                update(User)
+                .where(User.c.id == linked)
+                .values(email=email, emailVerified=True, updatedAt=now)
+            )
+            return linked
+        if owner is None:
+            created = await OAuthIdentityStore().resolve_or_create(
+                connection,
+                profile=OAuthProfileRecord(
+                    profile.provider,
+                    profile.provider_user_id,
+                    email,
+                    True,
+                    profile.name,
+                    profile.profile_url,
+                ),
+                default_role=DEFAULT_ROLE,
+                now=now,
+            )
+            if created.email != email:
+                raise SocialSignupConflict()
+            return created.id
+        user = await self.lock_user(connection, user_id=str(owner))
+        if (
+            user is None
+            or user.user_type != "CUSTOMER"
+            or not user.email_verified
+            or user.status is not UserStatus.ACTIVE
+            or user.email != email
+            or any(role.name in {"admin", "viewer"} for role in user.roles)
+            or ("fantra", "user") not in {(role.service_key, role.name) for role in user.roles}
+            or (user.account_expires_at is not None and user.account_expires_at <= now)
+        ):
+            return None
+        await connection.execute(
+            insert(SocialAccount).values(
+                id=application_uuid(),
+                provider=profile.provider,
+                providerUserId=profile.provider_user_id,
+                providerEmail=profile.email,
+                userId=user.id,
+                createdAt=now,
+            )
+        )
+        return user.id
+
+    async def can_verify_social_email(
+        self, connection: AsyncConnection, *, user_id: str, now: datetime
+    ) -> OidcUserRecord | None:
+        user = await self.lock_user(connection, user_id=user_id)
+        if (
+            user is None
+            or user.user_type != "CUSTOMER"
+            or user.email_verified
+            or user.status is not UserStatus.ACTIVE
+            or (user.account_expires_at is not None and user.account_expires_at <= now)
+            or {(role.service_key, role.name) for role in user.roles} != {("fantra", "user")}
+        ):
+            return None
+        password = await connection.execute(
+            select(PasswordCredential.c.id).where(PasswordCredential.c.userId == user_id)
+        )
+        socials = await connection.execute(
+            select(SocialAccount.c.id).where(SocialAccount.c.userId == user_id).limit(2)
+        )
+        return user if password.scalar_one_or_none() is None and len(socials.all()) == 1 else None
 
     async def _with_roles(self, connection: AsyncConnection, user: object) -> OidcUserRecord:
         typed = cast(_OidcUserRow, user)
