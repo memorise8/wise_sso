@@ -518,17 +518,46 @@ async def test_social_email_proof_is_bound_and_single_use() -> None:
     )
 
 
-def test_social_signup_only_accepts_explicit_customer_fantra_policy() -> None:
-    assert OidcClientPolicy.model_validate(client_json()).allow_social_signup is False
-    with pytest.raises(ValueError, match="customer-only FANTRA"):
-        OidcClientPolicy.model_validate(client_json(allowSocialSignup=True))
-
-    policy = OidcClientPolicy.model_validate(
-        client_json(
-            allowSocialSignup=True,
-            allowedUserTypes=["CUSTOMER"],
-            requiredRoles=[{"serviceKey": "fantra", "name": "user"}],
-            groupsServiceKeys=["fantra"],
-        )
+@pytest.mark.parametrize(
+    ("user_types", "accepted"),
+    [
+        (["CUSTOMER"], True),
+        (["CUSTOMER", "EMPLOYEE"], True),
+        (["EMPLOYEE", "CUSTOMER"], True),
+        (["EMPLOYEE"], False),
+        (["CUSTOMER", "EXTERNAL"], False),
+        (["CUSTOMER", "UNCLASSIFIED"], False),
+        (None, False),
+    ],
+)
+def test_social_signup_requires_an_explicit_customer_policy(user_types, accepted) -> None:
+    value = client_json(
+        allowSocialSignup=True,
+        allowedUserTypes=user_types,
+        requiredRoles=[{"serviceKey": "fantra", "name": "user"}],
+        groupsServiceKeys=["fantra"],
     )
-    assert policy.allow_social_signup
+    if user_types is None:
+        del value["allowedUserTypes"]
+
+    if accepted:
+        policy = OidcClientPolicy.model_validate(value)
+        assert policy.allow_social_signup
+        assert policy.allowed_user_types == tuple(user_types)
+    else:
+        with pytest.raises(ValueError, match="Social signup requires"):
+            OidcClientPolicy.model_validate(value)
+
+
+@pytest.mark.parametrize("role_names", [[], ["admin"], ["user", "admin"]])
+def test_social_signup_still_requires_exactly_fantra_user(role_names) -> None:
+    assert OidcClientPolicy.model_validate(client_json()).allow_social_signup is False
+    with pytest.raises(ValueError, match=r"Social signup requires|requiredRoles"):
+        OidcClientPolicy.model_validate(
+            client_json(
+                allowSocialSignup=True,
+                allowedUserTypes=["CUSTOMER", "EMPLOYEE"],
+                requiredRoles=[{"serviceKey": "fantra", "name": name} for name in role_names],
+                groupsServiceKeys=["fantra"],
+            )
+        )
