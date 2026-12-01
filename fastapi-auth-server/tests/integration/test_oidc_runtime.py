@@ -21,8 +21,27 @@ import pytest
 from dotenv import dotenv_values
 from sqlalchemy import delete, func, insert, select, update
 
-from wiseacct_sso.infrastructure.oidc_state import OidcSocialEmailProofStore
+from wiseacct_sso.application.oidc import (
+    AuthorizationRequest,
+    AuthorizationResult,
+    AuthorizationStart,
+    OidcRequestContext,
+    OidcService,
+    OidcServiceError,
+    SocialSignupRequired,
+)
+from wiseacct_sso.domain.oauth import OAuthProfile
+from wiseacct_sso.infrastructure.oauth_providers import OAuthProviderConfig
+from wiseacct_sso.infrastructure.oidc_state import (
+    OidcAuthorizationCodeStore,
+    OidcAuthorizationTransactionStore,
+    OidcProviderStateStore,
+    OidcSocialEmailProofStore,
+)
+from wiseacct_sso.infrastructure.oidc_tokens import OidcAccessTokenStore, OidcIdTokenSigner
 from wiseacct_sso.infrastructure.redis import RedisOptions, RedisStateStore
+from wiseacct_sso.infrastructure.security import AsyncPasswordHasher
+from wiseacct_sso.oidc_config import OidcClientPolicy, OidcClientRegistry
 from wiseacct_sso.persistence.database import Database
 from wiseacct_sso.persistence.models import (
     AuditLog,
@@ -924,3 +943,159 @@ async def test_oidc_social_email_proof_expires_and_rejects_replay() -> None:
         assert results.count(email) == results.count(None) == 1
     finally:
         await redis.close()
+
+
+async def test_social_signup_client_admits_linked_employee_without_auto_linking() -> None:
+    database = Database(DATABASE_URL)
+    redis = RedisStateStore.from_options(RedisOptions(url=REDIS_URL))
+    identities = OidcIdentityStore()
+    unique = uuid4().hex
+    employee_email = f"employee-{unique}@integration.invalid"
+    customer_email = f"customer-{unique}@integration.invalid"
+    linked_subject = f"{unique}-linked"
+    client = OidcClientPolicy.model_validate(
+        {
+            "clientId": "social-signup-runtime",
+            "redirectUris": ["https://customer.integration.invalid/callback"],
+            "clientSecretHash": CLIENT_SECRET_HASH,
+            "allowedUserTypes": ["CUSTOMER", "EMPLOYEE"],
+            "allowSocialSignup": True,
+            "requiredRoles": [{"serviceKey": "fantra", "name": "user"}],
+            "groupsServiceKeys": ["fantra"],
+            "requirePkce": True,
+        }
+    )
+    redirect_uri = client.redirect_uris[0]
+    provider_config = OAuthProviderConfig(
+        authorize_endpoint="https://provider.integration.invalid/authorize",
+        token_endpoint="https://provider.integration.invalid/token",
+        user_info_endpoint="https://provider.integration.invalid/profile",
+        client_id="fixture",
+        client_secret="fixture",
+        redirect_uri=f"{PUBLIC_ORIGIN}/oauth2/providers/kakao/callback",
+        scope="profile_nickname",
+    )
+    proofs: dict[str, str] = {}
+
+    class FakeProvider:
+        async def fetch_profile(self, provider, _config, code):
+            return OAuthProfile(provider, code, None, False, "Social fixture", None)
+
+    class CaptureMail:
+        async def send_email_verification(self, *, to: str, verification_url: str) -> None:
+            proofs[to] = parse_qs(urlparse(verification_url).query)["token"][0]
+
+    codes = OidcAuthorizationCodeStore(redis)
+    service = OidcService(
+        database=lambda: database,
+        passwords=AsyncPasswordHasher(),
+        clients=OidcClientRegistry((client,)),
+        transactions=OidcAuthorizationTransactionStore(redis),
+        provider_states=OidcProviderStateStore(redis),
+        codes=codes,
+        access_tokens=OidcAccessTokenStore(redis),
+        id_tokens=OidcIdTokenSigner(
+            private_key=dotenv_values(ENV_FILE)["JWT_ACCESS_PRIVATE_KEY"],
+            key_id="fixture",
+            issuer=PUBLIC_ORIGIN,
+        ),
+        provider_config=lambda _provider: provider_config,
+        oauth_client=FakeProvider,
+        redis=lambda: redis,
+        signup_mail=CaptureMail(),
+        signup_origin=PUBLIC_ORIGIN,
+    )
+    context = OidcRequestContext(ip_address=None, user_agent=None)
+
+    async def sign_in(subject: str):
+        start = await service.begin_authorization(
+            AuthorizationRequest(
+                client_id=client.client_id,
+                redirect_uri=redirect_uri,
+                response_type="code",
+                scopes=("openid",),
+                state="runtime-state",
+                nonce=None,
+                code_challenge=CHALLENGE,
+                code_challenge_method="S256",
+            ),
+            context,
+        )
+        assert isinstance(start, AuthorizationStart)
+        provider_url = await service.provider_start(
+            transaction_id=start.transaction_id,
+            browser_binding=start.browser_binding,
+            provider="kakao",
+        )
+        result = await service.provider_callback(
+            provider="kakao",
+            code=subject,
+            state=parse_qs(urlparse(provider_url).query)["state"][0],
+            browser_binding=start.browser_binding,
+            context=context,
+        )
+        return start, result
+
+    async def verify_email(start: AuthorizationStart, email: str) -> AuthorizationResult:
+        binding = {
+            "transaction_id": start.transaction_id,
+            "browser_binding": start.browser_binding,
+            "csrf_token": start.csrf_token,
+        }
+        await service.send_social_signup_email(**binding, email=email)
+        return await service.confirm_social_signup(**binding, token=proofs[email], context=context)
+
+    async def authorized_user(result: AuthorizationResult) -> str:
+        assert result.redirect_url.startswith(f"{redirect_uri}?")
+        code = parse_qs(urlparse(result.redirect_url).query)["code"][0]
+        record = await codes.consume_for_client(code, client.client_id)
+        assert record is not None
+        return record.user_id
+
+    try:
+        await redis.start()
+        async with database.engine.begin() as connection:
+            employee = await identities.enroll_verified_social_user(
+                connection,
+                profile=OAuthProfileRecord("kakao", linked_subject, None, False, "Employee", None),
+                email=employee_email,
+                now=utc_now_ms(),
+            )
+            assert employee is not None
+            employee_id, created = employee
+            assert created
+            await connection.execute(
+                update(User).where(User.c.id == employee_id).values(userType="EMPLOYEE")
+            )
+
+        _, linked_result = await sign_in(linked_subject)
+        assert isinstance(linked_result, AuthorizationResult)
+        assert await authorized_user(linked_result) == employee_id
+
+        unlinked_subject = f"{unique}-unlinked"
+        denied_start, denied_result = await sign_in(unlinked_subject)
+        assert isinstance(denied_result, SocialSignupRequired)
+        with pytest.raises(OidcServiceError) as denied:
+            await verify_email(denied_start, employee_email)
+        assert denied.value.status_code == 403
+        assert denied.value.error == "access_denied"
+        async with database.connection() as connection:
+            assert (
+                await identities.find_existing_social_user_id(
+                    connection, provider="kakao", provider_user_id=unlinked_subject
+                )
+                is None
+            )
+
+        customer_start, signup_result = await sign_in(f"{unique}-customer")
+        assert isinstance(signup_result, SocialSignupRequired)
+        customer_id = await authorized_user(await verify_email(customer_start, customer_email))
+        assert customer_id != employee_id
+        async with database.engine.begin() as connection:
+            customer = await identities.lock_user(connection, user_id=customer_id)
+            assert customer is not None
+            assert customer.user_type == "CUSTOMER"
+            assert customer.email == customer_email and customer.email_verified
+    finally:
+        await redis.close()
+        await database.close()
