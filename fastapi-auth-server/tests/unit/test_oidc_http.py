@@ -15,6 +15,7 @@ from wiseacct_sso.application.oidc import (
     AuthorizationResult,
     AuthorizationStart,
     OidcRequestContext,
+    OidcService,
     OidcServiceError,
     SocialSignupRequired,
     TokenExchangeInput,
@@ -555,3 +556,103 @@ def test_social_signup_needs_same_browser_and_explicit_confirmation() -> None:
     assert completed.status_code == 303
     assert completed.headers["location"].endswith("?code=oidc-code")
     assert service.confirmed
+
+
+def test_account_signup_prompt_and_continue_require_same_origin() -> None:
+    class AccountService(FakeOidcService):
+        welcome = True
+
+        async def account_social_methods(
+            self, token: str | None
+        ) -> tuple[str, tuple[str, ...], bool]:
+            assert token == "account-session"
+            return "account-csrf", ("kakao",), self.welcome
+
+        async def continue_social_signup(
+            self, token: str | None, csrf: str, context: OidcRequestContext
+        ) -> AuthorizationResult:
+            assert token == "account-session" and csrf == "account-csrf"
+            self.welcome = False
+            return AuthorizationResult("https://client.example.test/callback?code=oidc-code")
+
+        async def unlink_account_social(
+            self,
+            token: str | None,
+            csrf: str,
+            provider: OAuthProvider,
+            providers: tuple[OAuthProvider, ...],
+            context: OidcRequestContext,
+        ) -> None:
+            raise OidcServiceError(
+                "invalid_request", "마지막 로그인 방법은 해제할 수 없습니다.", status_code=409
+            )
+
+        async def finish_account_link(
+            self,
+            token: str | None,
+            provider: OAuthProvider,
+            state: str,
+            code: str | None,
+            context: OidcRequestContext,
+        ) -> None:
+            raise OidcServiceError("access_denied", "이미 연결된 로그인입니다.", status_code=409)
+
+    service = AccountService()
+    app = build_oidc_app(
+        service=service,
+        account_service=cast(OidcService, service),
+        public_origin=PUBLIC_ORIGIN,
+        providers=("kakao", "naver"),
+    )
+    client = TestClient(
+        SecurityHeadersMiddleware(app, oidc_form_action_sources=("https://client.example.test",)),
+        base_url=PUBLIC_ORIGIN,
+        follow_redirects=False,
+    )
+    client.cookies.set("__Host-wise_sso", "account-session")
+    page = client.get("/oauth2/account")
+    assert page.status_code == 200
+    assert "서비스로 계속하기" in page.text
+    assert "네이버 연결" in page.text
+    assert "카카오 연결 해제" not in page.text
+    assert (
+        "form-action 'self' https://client.example.test;" in page.headers["content-security-policy"]
+    )
+    assert (
+        client.post(
+            "/oauth2/account/continue",
+            headers={"Origin": "https://different.example.test"},
+            data={"csrf_token": "account-csrf"},
+        ).status_code
+        == 400
+    )
+    assert service.welcome
+    result = client.post(
+        "/oauth2/account/continue",
+        headers={"Origin": PUBLIC_ORIGIN},
+        data={"csrf_token": "account-csrf"},
+    )
+    assert result.status_code == 303
+    assert result.headers["location"] == "https://client.example.test/callback?code=oidc-code"
+    page = client.get("/oauth2/account")
+    assert "서비스로 계속하기" not in page.text
+    assert "카카오 연결 해제" in page.text
+
+    blocked = client.post(
+        "/oauth2/account/unlink",
+        headers={"Origin": PUBLIC_ORIGIN},
+        data={"csrf_token": "account-csrf", "provider": "kakao"},
+    )
+    assert blocked.status_code == 409
+    assert "로그인 방법을 해제할 수 없습니다" in blocked.text
+    assert "마지막 로그인 방법은 해제할 수 없습니다" in blocked.text
+    assert 'href="/oauth2/account"' in blocked.text
+
+    duplicate = client.get(
+        "/oauth2/providers/naver/callback",
+        params={"state": "link." + "A" * 43, "code": "provider-code"},
+    )
+    assert duplicate.status_code == 409
+    assert "로그인 방법을 연결할 수 없습니다" in duplicate.text
+    assert "이미 연결된 로그인입니다" in duplicate.text
+    assert 'href="/oauth2/account"' in duplicate.text

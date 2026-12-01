@@ -761,7 +761,7 @@ class SecurityHeadersMiddleware:
                     if (
                         name == "content-security-policy"
                         and (
-                            scope.get("path") == "/oauth2/login"
+                            scope.get("path") in {"/oauth2/login", "/oauth2/account"}
                             or (
                                 scope.get("path") == "/oauth2/social-signup/confirm"
                                 and scope.get("method") == "GET"
@@ -779,6 +779,7 @@ class SecurityHeadersMiddleware:
                     if name == "referrer-policy" and scope.get("path") in {
                         "/oauth2/login",
                         "/oauth2/session",
+                        "/oauth2/account",
                         "/oauth2/admin/login",
                         "/oauth2/admin/dashboard",
                         "/oauth2/invitations/accept",

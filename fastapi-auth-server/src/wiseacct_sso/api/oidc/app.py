@@ -163,6 +163,7 @@ def build_oidc_app(
     invitation_service: EmployeeInvitationService | None = None,
     portal_service: OidcService | None = None,
     signup_service: OidcSignupHttpService | None = None,
+    account_service: OidcService | None = None,
     admin_services: Phase6Services | None = None,
     service_auth: ServiceClientAuth | None = None,
     service_invitations: ServiceInvitationService | None = None,
@@ -363,6 +364,7 @@ def build_oidc_app(
 
     @app.get("/oauth2/providers/{provider}/callback", include_in_schema=False)
     async def provider_callback(provider: str, request: Request) -> Response:
+        transaction: str | None = None
         try:
             selected = _provider(provider)
             values = _query(
@@ -371,6 +373,23 @@ def build_oidc_app(
             )
             state = _required_fields(values, ("state",))["state"]
             _bounded(state, 512)
+            if state.startswith("link.") and account_service is not None:
+                code = _optional_bounded(values, "code", 4_096)
+                if ("error" in values) == (code is not None):
+                    raise ParseError("invalid link response")
+                try:
+                    await account_service.finish_account_link(
+                        request.cookies.get(SSO_COOKIE_NAME),
+                        selected,
+                        state,
+                        code,
+                        _context(request),
+                    )
+                except OidcServiceError as error:
+                    return _account_error_page(
+                        "로그인 방법을 연결할 수 없습니다", error.description, error.status_code
+                    )
+                return RedirectResponse("/oauth2/account", status_code=303)
             transaction = provider_state_transaction_id(state)
             if transaction is None:
                 raise ParseError("invalid provider state")
@@ -475,6 +494,99 @@ def build_oidc_app(
         _clear_transaction_cookies(response, transaction)
         return response
 
+    @app.get("/oauth2/account", include_in_schema=False)
+    async def account_methods(request: Request) -> Response:
+        if account_service is None:
+            return _login_error_page("계정 설정을 사용할 수 없습니다.", 404)
+        try:
+            csrf, connected, welcome = await account_service.account_social_methods(
+                request.cookies.get(SSO_COOKIE_NAME)
+            )
+        except OidcServiceError as error:
+            return _login_error_page(error.description, error.status_code)
+        buttons = []
+        for provider in OAUTH_PROVIDERS:
+            if provider not in connected and provider not in providers:
+                continue
+            if welcome and provider in connected:
+                continue
+            action = "unlink" if provider in connected else "link"
+            label = "연결 해제" if action == "unlink" else "연결"
+            name = {"google": "Google", "naver": "네이버", "kakao": "카카오"}[provider]
+            buttons.append(
+                f'<form method="post" action="/oauth2/account/{action}">'
+                f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
+                f'<input type="hidden" name="provider" value="{provider}">'
+                f'<button type="submit">{name} {label}</button></form>'
+            )
+        if welcome:
+            buttons.insert(
+                0,
+                "<p>Google·네이버·카카오 중 다른 방법으로 가입한 적이 있나요?</p>"
+                "<p>연결할 방법을 선택하거나 서비스로 계속할 수 있습니다. "
+                "이미 다른 계정에서 쓰는 방법은 그 계정에서 먼저 해제해 주세요.</p>",
+            )
+            buttons.append(
+                '<form method="post" action="/oauth2/account/continue">'
+                f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
+                '<button type="submit">서비스로 계속하기</button></form>'
+            )
+        return HTMLResponse(
+            '<!doctype html><html lang="ko"><meta charset="utf-8">'
+            "<title>로그인 방법 관리</title><h1>로그인 방법 관리</h1>"
+            + "".join(buttons)
+            + "</html>"
+        )
+
+    @app.post("/oauth2/account/{action}", include_in_schema=False)
+    async def change_account_method(action: str, request: Request) -> Response:
+        if account_service is None or action not in {"link", "unlink", "continue"}:
+            return _login_error_page("계정 설정을 사용할 수 없습니다.", 404)
+        title = {
+            "link": "로그인 방법을 연결할 수 없습니다",
+            "unlink": "로그인 방법을 해제할 수 없습니다",
+            "continue": "가입을 계속할 수 없습니다",
+        }[action]
+        try:
+            _require_origin(request, origin)
+            if action == "continue":
+                fields_for_continue = ("csrf_token",)
+                values = _required_fields(
+                    await _form(request, allowed=frozenset(fields_for_continue)),
+                    fields_for_continue,
+                )
+                result = await account_service.continue_social_signup(
+                    request.cookies.get(SSO_COOKIE_NAME),
+                    _bounded(values["csrf_token"], 128),
+                    _context(request),
+                )
+                response = RedirectResponse(result.redirect_url, status_code=303)
+                _set_session_cookie(response, result)
+                return response
+            fields = ("csrf_token", "provider")
+            form = _required_fields(await _form(request, allowed=frozenset(fields)), fields)
+            provider = _provider(form["provider"])
+            csrf = _bounded(form["csrf_token"], 128)
+            token = request.cookies.get(SSO_COOKIE_NAME)
+            if action == "unlink":
+                await account_service.unlink_account_social(
+                    token, csrf, provider, providers, _context(request)
+                )
+                return RedirectResponse("/oauth2/account", status_code=303)
+            if provider not in providers:
+                raise ParseError("disabled provider")
+            destination = await account_service.start_account_link(token, csrf, provider)
+        except ParseError:
+            return _account_error_page(title, "계정 변경 요청을 확인할 수 없습니다.", 400)
+        except OidcServiceError as error:
+            return _account_error_page(title, error.description, error.status_code)
+        # A link navigation avoids extending the form-action CSP to third-party providers.
+        return HTMLResponse(
+            '<!doctype html><html lang="ko"><meta charset="utf-8">'
+            "<title>소셜 계정 연결</title><h1>소셜 계정 연결</h1>"
+            f'<a href="{html.escape(destination, quote=True)}">소셜 계정 인증 계속하기</a></html>'
+        )
+
     @app.get("/oauth2/session", include_in_schema=False)
     async def session_page(request: Request) -> Response:
         csrf = await service.session_logout_token(request.cookies.get(SSO_COOKIE_NAME))
@@ -487,6 +599,7 @@ def build_oidc_app(
             return response
         return HTMLResponse(
             '<!doctype html><html lang="ko"><meta charset="utf-8"><h1>중앙 SSO 로그인 상태</h1>'
+            '<p><a href="/oauth2/account">로그인 방법 관리</a></p>'
             "<p>종료하면 다음 서비스 로그인 시 다시 인증해야 합니다. "
             "각 서비스의 기존 로그인은 별도입니다.</p>"
             '<form method="post" action="/oauth2/session/logout">'
@@ -856,6 +969,20 @@ def _social_signup_page(
         f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
         f'{field}<button type="submit">{button}</button></form></section></main></html>',
         headers={"referrer-policy": "origin"},
+    )
+
+
+def _account_error_page(title: str, message: str, status_code: int) -> HTMLResponse:
+    return HTMLResponse(
+        '<!doctype html><html lang="ko"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<link rel="stylesheet" href="/assets/auth.css?v=20261126a">'
+        f'<title>{html.escape(title)}</title><main class="auth-shell">'
+        f'<section class="auth-panel"><h1>{html.escape(title)}</h1>'
+        f"<p>{html.escape(message)}</p>"
+        '<p><a href="/oauth2/account">로그인 방법 관리로 돌아가기</a></p>'
+        "</section></main></html>",
+        status_code=status_code,
     )
 
 
