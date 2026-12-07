@@ -432,6 +432,17 @@ def build_oidc_app(
         if isinstance(result, SocialSignupRequired):
             if not csrf:
                 return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
+            if selected in ("kakao", "naver") and result.email and signup_service is not None:
+                try:
+                    await signup_service.send_social_signup_email(
+                        transaction_id=transaction,
+                        browser_binding=binding,
+                        csrf_token=csrf,
+                        email=result.email,
+                    )
+                except OidcServiceError as error:
+                    return _login_error_page(error.description, error.status_code)
+                return _social_signup_email_sent_page()
             return _social_signup_page(transaction, csrf, email=result.email or "")
         response = RedirectResponse(result.redirect_url, status_code=303)
         _set_session_cookie(response, result)
@@ -451,11 +462,7 @@ def build_oidc_app(
             return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
         except OidcServiceError as error:
             return _login_error_page(error.description, error.status_code)
-        return HTMLResponse(
-            '<!doctype html><html lang="ko"><meta charset="utf-8">'
-            "<title>이메일 확인</title><h1>확인 메일을 보냈습니다</h1>"
-            "<p>가입을 시작한 브라우저에서 메일의 링크를 열어 주세요.</p></html>"
-        )
+        return _social_signup_email_sent_page()
 
     @app.get("/oauth2/social-signup/confirm", include_in_schema=False)
     async def social_signup_confirmation_page(request: Request) -> Response:
@@ -940,6 +947,14 @@ async def _social_signup_form(
     if not binding or cookie_csrf != csrf:
         raise ParseError("invalid signup browser binding")
     return transaction, binding, csrf, _bounded(values[field], 512)
+
+
+def _social_signup_email_sent_page() -> HTMLResponse:
+    return HTMLResponse(
+        '<!doctype html><html lang="ko"><meta charset="utf-8">'
+        "<title>이메일 확인</title><h1>확인 메일을 보냈습니다</h1>"
+        "<p>가입을 시작한 브라우저에서 메일의 링크를 열어 주세요.</p></html>"
+    )
 
 
 def _social_signup_page(
