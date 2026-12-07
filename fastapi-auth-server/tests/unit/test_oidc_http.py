@@ -4,6 +4,7 @@ import base64
 from pathlib import Path
 from typing import NoReturn, cast
 
+import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 from pytest import CaptureFixture
@@ -474,13 +475,25 @@ def test_unknown_oidc_paths_and_methods_keep_isolated_error_contract() -> None:
     assert missing.headers["cache-control"] == method.headers["cache-control"] == "no-store"
 
 
-def test_social_signup_needs_same_browser_and_explicit_confirmation() -> None:
+@pytest.mark.parametrize(
+    ("provider", "provider_email", "auto_send"),
+    [
+        ("google", "customer@example.test", False),
+        ("kakao", "customer@example.test", True),
+        ("kakao", None, False),
+        ("naver", "customer@example.test", True),
+        ("naver", None, False),
+    ],
+)
+def test_social_signup_needs_same_browser_and_explicit_confirmation(
+    provider, provider_email, auto_send
+) -> None:
     class SignupService(FakeOidcService):
         sent = False
         confirmed = False
 
         async def provider_callback(self, **kwargs: object) -> SocialSignupRequired:
-            return SocialSignupRequired("customer@example.test")
+            return SocialSignupRequired(provider_email)
 
         async def send_social_signup_email(self, **kwargs: str) -> None:
             assert kwargs["email"] == "customer@example.test"
@@ -497,7 +510,7 @@ def test_social_signup_needs_same_browser_and_explicit_confirmation() -> None:
         service=service,
         signup_service=service,
         public_origin=PUBLIC_ORIGIN,
-        providers=("google",),
+        providers=(provider,),
     )
     client = TestClient(
         SecurityHeadersMiddleware(app, oidc_form_action_sources=("https://client.example.test",)),
@@ -506,23 +519,28 @@ def test_social_signup_needs_same_browser_and_explicit_confirmation() -> None:
     )
     _authorize(client)
     signup = client.get(
-        "/oauth2/providers/google/callback",
+        f"/oauth2/providers/{provider}/callback",
         params={"code": "provider-code", "state": PROVIDER_STATE},
     )
     assert signup.status_code == 200
-    assert signup.headers["referrer-policy"] == "origin"
-    assert 'value="customer@example.test"' in signup.text
+    assert signup.headers["referrer-policy"] == ("no-referrer" if auto_send else "origin")
     assert "location" not in signup.headers
     assert not service.confirmed
     form = {"transaction": TRANSACTION, "csrf_token": "csrf-1"}
-    assert (
-        client.post(
-            "/oauth2/social-signup/email",
-            data={**form, "email": "customer@example.test"},
-            headers={"Origin": PUBLIC_ORIGIN},
-        ).status_code
-        == 200
-    )
+    assert service.sent is auto_send
+    if auto_send:
+        assert "확인 메일을 보냈습니다" in signup.text
+        assert 'name="email"' not in signup.text
+    else:
+        assert f'value="{provider_email or ""}"' in signup.text
+        assert (
+            client.post(
+                "/oauth2/social-signup/email",
+                data={**form, "email": "customer@example.test"},
+                headers={"Origin": PUBLIC_ORIGIN},
+            ).status_code
+            == 200
+        )
     assert service.sent
     params = {"transaction": TRANSACTION, "token": "email-proof"}
     other = TestClient(
@@ -537,7 +555,8 @@ def test_social_signup_needs_same_browser_and_explicit_confirmation() -> None:
         "form-action 'self' https://client.example.test;"
         in confirm.headers["content-security-policy"]
     )
-    assert "form-action 'self';" in signup.headers["content-security-policy"]
+    if not auto_send:
+        assert "form-action 'self';" in signup.headers["content-security-policy"]
     assert not service.confirmed
     assert (
         client.post(
