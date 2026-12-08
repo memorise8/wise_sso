@@ -656,3 +656,45 @@ def test_account_signup_prompt_and_continue_require_same_origin() -> None:
     assert "로그인 방법을 연결할 수 없습니다" in duplicate.text
     assert "이미 연결된 로그인입니다" in duplicate.text
     assert 'href="/oauth2/account"' in duplicate.text
+
+
+def test_lab_phone_route_requires_origin_and_keeps_inbox_out_of_cache() -> None:
+    from wiseacct_sso.application.phone_verification import PhoneView
+
+    class AccountService(FakeOidcService):
+        phone_verification_enabled = True
+        mutations = 0
+
+        async def account_phone(
+            self, token: str | None, **options: str | None
+        ) -> tuple[str, PhoneView]:
+            assert token == "account-session"
+            if options:
+                if options["csrf"] != "account-csrf":
+                    raise OidcServiceError("invalid_request", "요청을 확인할 수 없습니다.")
+                assert options["action"] == "send"
+                self.mutations += 1
+            return "account-csrf", PhoneView(
+                pending="010-****-0003", expires_at=1_800_000_000,
+                resend_at=1_799_999_760, lab_code="654321",
+            )
+
+    service = AccountService()
+    app = build_oidc_app(
+        service=service, account_service=cast(OidcService, service), public_origin=PUBLIC_ORIGIN
+    )
+    client = TestClient(app, base_url=PUBLIC_ORIGIN, follow_redirects=False)
+    client.cookies.set("__Host-wise_sso", "account-session")
+    path = "/oauth2/account/phone"
+    inbox = client.get(path)
+    assert inbox.status_code == 200
+    assert inbox.headers["cache-control"] == "no-store"
+    assert "654321" in inbox.text and "010-0000-0003" not in inbox.text
+    data = {"action": "send", "request_id": "request-1", "value": "010-0000-0003"}
+    assert client.post(path, data={**data, "csrf_token": "account-csrf"}).status_code == 400
+    headers = {"Origin": PUBLIC_ORIGIN}
+    assert client.post(path, data={**data, "csrf_token": "wrong"}, headers=headers).status_code == 400
+    assert service.mutations == 0
+    result = client.post(path, data={**data, "csrf_token": "account-csrf"}, headers=headers)
+    assert result.status_code == 303 and result.headers["location"] == path
+    assert service.mutations == 1

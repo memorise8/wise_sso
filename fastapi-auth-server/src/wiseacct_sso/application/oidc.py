@@ -18,6 +18,7 @@ import structlog
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from wiseacct_sso.application.phone_verification import PhoneVerification, PhoneView
 from wiseacct_sso.domain.auth import PasswordAuthFailure, PasswordAuthReason, normalize_email
 from wiseacct_sso.domain.external_accounts import is_expired
 from wiseacct_sso.domain.oauth import OAuthProfile, OAuthProvider
@@ -227,6 +228,7 @@ class OidcService:
         redis: RedisProvider | None = None,
         signup_mail: MailService | None = None,
         signup_origin: str | None = None,
+        phone_verification: PhoneVerification | None = None,
         client_rate_limit_window_seconds: int = 60,
         client_rate_limit_max_requests: int = 20,
         access_token_ttl_seconds: int = 300,
@@ -251,6 +253,7 @@ class OidcService:
         self._redis = redis
         self._signup_mail = signup_mail
         self._signup_origin = signup_origin
+        self._phone_verification = phone_verification
         self._client_rate_limit_window_seconds = client_rate_limit_window_seconds
         self._client_rate_limit_max_requests = client_rate_limit_max_requests
         self._access_token_ttl_seconds = access_token_ttl_seconds
@@ -1193,6 +1196,51 @@ class OidcService:
         ):
             raise OidcServiceError("login_required", "계정 세션이 만료되었습니다.", status_code=401)
         return user
+
+    @property
+    def phone_verification_enabled(self) -> bool:
+        return self._phone_verification is not None
+
+    async def account_phone(
+        self,
+        token: str | None,
+        *,
+        csrf: str | None = None,
+        action: str | None = None,
+        value: str = "",
+        request_id: str = "",
+        address: str = "",
+    ) -> tuple[str, PhoneView]:
+        phone = self._phone_verification
+        if phone is None or self._redis is None:
+            raise OidcServiceError(
+                "invalid_request", "휴대전화 인증을 사용할 수 없습니다.", status_code=404
+            )
+        if token is None:
+            raise OidcServiceError(
+                "login_required", "서비스에서 먼저 로그인해 주세요.", status_code=401
+            )
+        session = await self._account_session(token, csrf, mutation=action is not None)
+        async with self._database().engine.begin() as connection:
+            user = await self._account_user(connection, session)
+            if user.user_type != "CUSTOMER":
+                raise OidcServiceError(
+                    "access_denied", "고객 계정에서만 사용할 수 있습니다.", status_code=403
+                )
+            redis = self._redis()
+            if action in {"send", "resend"}:
+                await phone.issue(
+                    redis, user.id, token, address, request_id, value if action == "send" else None
+                )
+            elif action == "verify":
+                await phone.verify(connection, redis, user.id, token, value)
+            elif action == "remove":
+                await phone.remove(connection, redis, user.id)
+            view = (
+                await phone.view(connection, redis, user.id, token)
+                if action is None else PhoneView()
+            )
+            return session.csrf, view
 
     @staticmethod
     def _account_welcome_key(token: str) -> bytes:

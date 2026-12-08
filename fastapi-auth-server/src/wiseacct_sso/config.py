@@ -490,6 +490,10 @@ class Settings(BaseSettings):
     auth_clients: tuple[RelyingClientPolicy, ...] = Field(
         min_length=1, validation_alias="AUTH_CLIENTS_JSON"
     )
+    lab_phone_secret: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$",
+        validation_alias="LAB_PHONE_SECRET", repr=False,
+    )
     oidc_enabled: bool = Field(default=False, validation_alias="OIDC_ENABLED")
     oidc_clients: tuple[OidcClientPolicy, ...] = Field(
         default=(), validation_alias="OIDC_CLIENTS_JSON", repr=False
@@ -650,6 +654,14 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_cross_field_contract(self) -> Self:
+        if self.lab_phone_secret is not None and (
+            self.node_env == "production"
+            or not self.oidc_enabled
+            or self.oidc_public_origin not in {
+                "https://localhost:4444", "https://auth-lab.wiseaccounting.co.kr"
+            }
+        ):
+            raise ValueError("Lab phone verification requires the Wise Lab OIDC origin")
         _absolute_http_url(self.jwt_issuer, "JWT_ISSUER")
         _absolute_http_url(self.frontend_redirect_url, "FRONTEND_REDIRECT_URL")
         _absolute_http_url(self.google_redirect_uri, "GOOGLE_REDIRECT_URI")

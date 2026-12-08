@@ -81,6 +81,22 @@ User = Table(
     Index("User_accountExpiresAt_idx", "accountExpiresAt"),
 )
 
+CustomerPhone = Table(
+    "CustomerPhone",
+    metadata,
+    Column(
+        "userId",
+        Text,
+        ForeignKey(
+            "User.id", name="CustomerPhone_userId_fkey", ondelete="CASCADE", onupdate="CASCADE"
+        ),
+        nullable=False,
+    ),
+    Column("encryptedNumber", Text, nullable=False),
+    Column("verifiedAt", timestamp_ms, nullable=False),
+    PrimaryKeyConstraint("userId", name="CustomerPhone_pkey"),
+)
+
 PasswordCredential = Table(
     "PasswordCredential",
     metadata,

@@ -1,0 +1,7 @@
+# Use with docker-compose.oauth-local.yml and a separate Compose project.
+services:
+  app:
+    environment:
+      LAB_PHONE_SECRET: ${LAB_PHONE_SECRET:?Set a dedicated Wise Lab phone encryption secret}
+    ports: !override
+      - "127.0.0.1:${LAB_PHONE_HOST_PORT:?Choose an unused Wise Lab loopback port}:4001"

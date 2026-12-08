@@ -39,6 +39,7 @@ from wiseacct_sso.application.admin import Phase6AdminService
 from wiseacct_sso.application.auth import Phase5AuthService
 from wiseacct_sso.application.invitations import EmployeeInvitationService
 from wiseacct_sso.application.oidc import OidcService
+from wiseacct_sso.application.phone_verification import PhoneVerification
 from wiseacct_sso.application.service_clients import ServiceClientAuth
 from wiseacct_sso.application.service_invitations import ServiceInvitationService
 from wiseacct_sso.application.service_password_change import ServicePasswordChangeService
@@ -274,6 +275,10 @@ def create_runtime_app() -> FastAPI:
             redis=runtime_redis,
             signup_mail=mail_service,
             signup_origin=settings.oidc_public_origin,
+            phone_verification=(
+                PhoneVerification(settings.lab_phone_secret)
+                if settings.lab_phone_secret is not None else None
+            ),
         )
         invitation_service = EmployeeInvitationService(
             database=runtime_database,

@@ -5,11 +5,14 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import secrets
 import sys
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from pathlib import Path
 from typing import NoReturn, Protocol, cast
 from urllib.parse import quote, urlencode, urlsplit
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -29,6 +32,7 @@ from wiseacct_sso.application.oidc import (
     TokenResponse,
     UserInfo,
 )
+from wiseacct_sso.application.phone_verification import PhoneVerificationError, PhoneView
 from wiseacct_sso.application.service_clients import ServiceAuthError, ServiceClientAuth
 from wiseacct_sso.application.service_invitations import ServiceInvitationService
 from wiseacct_sso.application.service_password_change import ServicePasswordChangeService
@@ -519,6 +523,8 @@ def build_oidc_app(
                 f'<input type="hidden" name="provider" value="{provider}">'
                 f'<button type="submit">{name} {label}</button></form>'
             )
+        if not welcome and getattr(account_service, "phone_verification_enabled", False):
+            buttons.append('<p><a href="/oauth2/account/phone">내 개인정보 · 휴대전화 인증</a></p>')
         if welcome:
             buttons.insert(
                 0,
@@ -537,6 +543,48 @@ def build_oidc_app(
             + "".join(buttons)
             + "</html>"
         )
+
+    @app.get("/oauth2/account/phone", include_in_schema=False)
+    async def account_phone(request: Request) -> Response:
+        if account_service is None:
+            return _account_error_page("휴대전화 인증", "이 기능을 사용할 수 없습니다.", 404)
+        try:
+            csrf, view = await account_service.account_phone(request.cookies.get(SSO_COOKIE_NAME))
+        except OidcServiceError as error:
+            return _account_error_page("휴대전화 인증", error.description, error.status_code)
+        return _phone_page(csrf, view)
+
+    @app.post("/oauth2/account/phone", include_in_schema=False)
+    async def change_account_phone(request: Request) -> Response:
+        title = "휴대전화 인증"
+        if account_service is None or not account_service.phone_verification_enabled:
+            return _account_error_page(title, "이 기능을 사용할 수 없습니다.", 404)
+        token = request.cookies.get(SSO_COOKIE_NAME)
+        try:
+            _require_origin(request, origin)
+            values = await _form(
+                request, allowed=frozenset({"csrf_token", "action", "value", "request_id"})
+            )
+            action = values.get("action")
+            if action not in {"send", "resend", "verify", "remove"}:
+                raise ParseError("invalid phone action")
+            form = _required_fields(values, ("csrf_token", "request_id"))
+            await account_service.account_phone(
+                token,
+                csrf=_bounded(form["csrf_token"], 128),
+                action=action,
+                request_id=_bounded(form["request_id"], 64),
+                value=values.get("value", "")[:64],
+                address=_context(request).ip_address or "unknown",
+            )
+        except ParseError:
+            return _account_error_page(title, "요청을 확인할 수 없습니다.", 400)
+        except OidcServiceError as error:
+            return _account_error_page(title, error.description, error.status_code)
+        except PhoneVerificationError as error:
+            csrf, view = await account_service.account_phone(token)
+            return _phone_page(csrf, view, message=str(error), status=error.status)
+        return RedirectResponse("/oauth2/account/phone", status_code=303)
 
     @app.post("/oauth2/account/{action}", include_in_schema=False)
     async def change_account_method(action: str, request: Request) -> Response:
@@ -970,6 +1018,59 @@ def _social_signup_page(
         f'{field}<button type="submit">{button}</button></form></section></main></html>',
         headers={"referrer-policy": "origin"},
     )
+
+
+def _phone_page(
+    csrf: str, view: PhoneView, *, message: str = "", status: int = 200
+) -> HTMLResponse:
+    def form(action: str, label: str, fields: str = "") -> str:
+        return (
+            '<form method="post" action="/oauth2/account/phone">'
+            f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
+            f'<input type="hidden" name="request_id" value="{secrets.token_urlsafe(18)}">'
+            f'<input type="hidden" name="action" value="{action}">'
+            f'{fields}<button type="submit">{label}</button></form>'
+        )
+
+    def local_time(value: datetime) -> str:
+        return value.astimezone(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M:%S KST")
+
+    content = [
+        '<!doctype html><html lang="ko"><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        '<title>휴대전화 인증</title><h1>내 개인정보</h1><h2>휴대전화 인증</h2>',
+        '<p>Wise Lab 테스트 번호 010-0000-0000~010-0000-0009를 사용할 수 있습니다.</p>',
+    ]
+    if message:
+        content.append(f'<p role="alert">{html.escape(message)}</p>')
+    if view.registered and view.verified_at:
+        content.extend((
+            f'<p>인증 완료 · {view.registered} · {local_time(view.verified_at)}</p>',
+            form("remove", "등록 번호 삭제"),
+        ))
+    else:
+        content.append("<p>등록된 번호가 없습니다.</p>")
+    content.append(form(
+        "send",
+        "인증번호 발급",
+        '<label>휴대전화 번호 <input name="value" type="tel" maxlength="24" required></label>',
+    ))
+    if view.pending and view.expires_at is not None and view.resend_at is not None:
+        expiry = local_time(datetime.fromtimestamp(view.expires_at, ZoneInfo("UTC")))
+        next_send = local_time(datetime.fromtimestamp(view.resend_at, ZoneInfo("UTC")))
+        content.extend((
+            f'<p>인증 대기 · {view.pending}</p>',
+            f'<p>만료 {expiry} · 재발송 가능 {next_send}</p>',
+            f'<p>랩 수신함 · <code>{view.lab_code}</code></p>',
+            form(
+                "verify", "인증 확인",
+                '<label>인증번호 <input name="value" inputmode="numeric"'
+                ' pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></label>',
+            ),
+            form("resend", "인증번호 재발송"),
+        ))
+    content.append('<p><a href="/oauth2/account">계정 설정으로 돌아가기</a></p></html>')
+    return HTMLResponse("".join(content), status_code=status)
 
 
 def _account_error_page(title: str, message: str, status_code: int) -> HTMLResponse:
