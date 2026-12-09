@@ -780,6 +780,7 @@ class SecurityHeadersMiddleware:
                         "/oauth2/login",
                         "/oauth2/session",
                         "/oauth2/account",
+                        "/oauth2/account/phone",
                         "/oauth2/admin/login",
                         "/oauth2/admin/dashboard",
                         "/oauth2/invitations/accept",

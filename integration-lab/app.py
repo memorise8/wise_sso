@@ -39,6 +39,7 @@ class Pending:
     nonce: str
     verifier: str
     expires: float
+    return_to_account: bool = False
 
 
 @dataclass
@@ -186,7 +187,12 @@ def create_app(
                 ("전달받은 역할", "groups"),
             ]
         )
-        body = f'''<p>로그인 성공 · 이 서비스의 서버 세션이 유지되고 있습니다.</p><table>{rows}</table>
+        account_link = (
+            f'<p><a href="{html.escape(config.issuer, quote=True)}/oauth2/account">'
+            '내 정보 · 소셜 계정과 휴대전화 관리</a></p>'
+            if config.kind == "customer" else ""
+        )
+        body = f'''<p>로그인 성공 · 이 서비스의 서버 세션이 유지되고 있습니다.</p>{account_link}<table>{rows}</table>
 <p><a href="https://localhost:4445/">고객용 서비스</a> · <a href="https://localhost:4446/">직원용 서비스</a></p>
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="{session.csrf}"><button>이 서비스에서 로그아웃</button></form>
 <p><small>중앙 SSO 세션이 유효하면 다른 서비스에서 재입력 없이 권한을 검사합니다. 위 로그아웃은 이 더미의 세션만 종료합니다.</small></p>
@@ -196,12 +202,17 @@ def create_app(
     @app.get("/login")
     async def login(request: Request):
         cleanup()
-        if not set(request.query_params).issubset({"prompt", "max_age"}) or any(
+        if not set(request.query_params).issubset({"prompt", "max_age", "return_to"}) or any(
             len(request.query_params.getlist(k)) != 1 for k in request.query_params
         ):
             raise HTTPException(400, "Invalid login options")
         prompt = request.query_params.get("prompt")
         max_age = request.query_params.get("max_age")
+        return_to = request.query_params.get("return_to")
+        if return_to is not None and (
+            return_to != "account" or config.kind != "customer" or prompt != "login"
+        ):
+            raise HTTPException(400, "Invalid login destination")
         if prompt not in (None, "none", "login", "select_account", "consent"):
             raise HTTPException(400, "Invalid prompt")
         if max_age is not None and (
@@ -215,7 +226,10 @@ def create_app(
         verifier = secrets.token_urlsafe(48)
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
-        pending[binding] = Pending(state, nonce, verifier, time.monotonic() + 300)
+        pending[binding] = Pending(
+            state, nonce, verifier, time.monotonic() + 300,
+            return_to_account=return_to == "account",
+        )
         challenge = (
             base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
             .rstrip(b"=")
@@ -297,7 +311,8 @@ def create_app(
         sessions.pop(old, None)
         sid = secrets.token_urlsafe(32)
         sessions[sid] = Session(claims["sub"], time.monotonic() + 300, access_token)
-        response = RedirectResponse("/", 303)
+        destination = f"{config.issuer}/oauth2/account#phone" if flow.return_to_account else "/"
+        response = RedirectResponse(destination, 303)
         response.headers["Cache-Control"] = "no-store"
         cookie(response, sid, 300)
         return response

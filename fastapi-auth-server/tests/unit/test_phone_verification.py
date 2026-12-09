@@ -98,3 +98,28 @@ def test_resend_invalidates_old_code_and_preserves_failure_count() -> None:
             await phone.verify(connection, redis, *issued[:2], new)
 
     asyncio.run(run())
+
+
+def test_expired_code_cannot_change_registered_number() -> None:
+    async def run() -> None:
+        redis = _redis()
+        connection = AsyncMock()
+        connection.execute.return_value = Mock()
+        connection.execute.return_value.one_or_none.return_value = None
+        phone = PhoneVerification("ef" * 32)
+        await phone.issue(redis, "user", "session", "address", "form-1", "010-0000-0003")
+        view = await phone.view(connection, redis, "user", "session")
+        assert view.lab_code is not None
+        pending = next(
+            call.args for call in redis.set_if_absent.call_args_list
+            if ":pending:" in call.args[0]
+        )
+        assert pending[2] == 300
+        # Model Redis evicting the pending challenge at the end of its TTL.
+        await redis.consume(pending[0])
+        connection.execute.reset_mock()
+        with pytest.raises(PhoneVerificationError, match="만료"):
+            await phone.verify(connection, redis, "user", "session", view.lab_code)
+        connection.execute.assert_not_awaited()
+
+    asyncio.run(run())

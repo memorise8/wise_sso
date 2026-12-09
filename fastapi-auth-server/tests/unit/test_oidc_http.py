@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn, cast
 
@@ -11,6 +12,7 @@ from pytest import CaptureFixture
 from wiseacct_sso.api.middleware import SecurityHeadersMiddleware
 from wiseacct_sso.api.oidc import build_oidc_app
 from wiseacct_sso.application.oidc import (
+    AccountOverview,
     AuthorizationRequest,
     AuthorizationResult,
     AuthorizationStart,
@@ -564,9 +566,9 @@ def test_account_signup_prompt_and_continue_require_same_origin() -> None:
 
         async def account_social_methods(
             self, token: str | None
-        ) -> tuple[str, tuple[str, ...], bool]:
+        ) -> AccountOverview:
             assert token == "account-session"
-            return "account-csrf", ("kakao",), self.welcome
+            return AccountOverview("account-csrf", ("kakao",), self.welcome, None, "user@example.test")
 
         async def continue_social_signup(
             self, token: str | None, csrf: str, context: OidcRequestContext
@@ -661,9 +663,19 @@ def test_account_signup_prompt_and_continue_require_same_origin() -> None:
 def test_lab_phone_route_requires_origin_and_keeps_inbox_out_of_cache() -> None:
     from wiseacct_sso.application.phone_verification import PhoneView
 
+    lab_origin = "https://auth-lab.wiseaccounting.co.kr"
+
     class AccountService(FakeOidcService):
         phone_verification_enabled = True
         mutations = 0
+
+        async def account_social_methods(
+            self, token: str | None
+        ) -> AccountOverview:
+            assert token == "account-session"
+            return AccountOverview(
+                "account-csrf", ("naver", "kakao"), False, "고객 <테스트>", "customer@example.test"
+            )
 
         async def account_phone(
             self, token: str | None, **options: str | None
@@ -672,29 +684,63 @@ def test_lab_phone_route_requires_origin_and_keeps_inbox_out_of_cache() -> None:
             if options:
                 if options["csrf"] != "account-csrf":
                     raise OidcServiceError("invalid_request", "요청을 확인할 수 없습니다.")
+                if options["action"] == "remove":
+                    raise OidcServiceError(
+                        "login_required",
+                        "기존 로그인 방법으로 다시 인증해 주세요.",
+                        status_code=401,
+                    )
                 assert options["action"] == "send"
                 self.mutations += 1
             return "account-csrf", PhoneView(
+                registered="010-****-0004", verified_at=datetime.fromtimestamp(1_790_000_000, UTC),
                 pending="010-****-0003", expires_at=1_800_000_000,
                 resend_at=1_799_999_760, lab_code="654321",
             )
 
     service = AccountService()
     app = build_oidc_app(
-        service=service, account_service=cast(OidcService, service), public_origin=PUBLIC_ORIGIN
+        service=service, account_service=cast(OidcService, service), public_origin=lab_origin
     )
-    client = TestClient(app, base_url=PUBLIC_ORIGIN, follow_redirects=False)
+    client = TestClient(
+        SecurityHeadersMiddleware(app), base_url=lab_origin, follow_redirects=False
+    )
     client.cookies.set("__Host-wise_sso", "account-session")
     path = "/oauth2/account/phone"
-    inbox = client.get(path)
+    legacy = client.get(path)
+    assert legacy.status_code == 303
+    assert legacy.headers["location"] == "/oauth2/account#phone"
+    inbox = client.get("/oauth2/account")
     assert inbox.status_code == 200
     assert inbox.headers["cache-control"] == "no-store"
+    assert inbox.headers["referrer-policy"] == "same-origin"
+    assert "네이버 연결 해제" in inbox.text and "카카오 연결 해제" in inbox.text
+    assert 'href="https://customer-test.wiseaccounting.co.kr/"' in inbox.text
+    assert "외부 고객용 더미로 돌아가기" in inbox.text
+    assert "현재 로그인한 계정" in inbox.text
+    assert "<h1>내 정보</h1>" in inbox.text
+    assert "고객 &lt;테스트&gt;" in inbox.text
+    assert "customer@example.test" in inbox.text
+    assert 'href="/assets/account.css?v=2"' in inbox.text
+    assert 'id="account-social-heading"' in inbox.text
+    assert 'id="account-phone-heading"' in inbox.text
+    assert "새 번호로 변경" in inbox.text and "번호 삭제 확인" in inbox.text
+    assert "010-****-0004" in inbox.text and "010-****-0003" in inbox.text
     assert "654321" in inbox.text and "010-0000-0003" not in inbox.text
     data = {"action": "send", "request_id": "request-1", "value": "010-0000-0003"}
     assert client.post(path, data={**data, "csrf_token": "account-csrf"}).status_code == 400
-    headers = {"Origin": PUBLIC_ORIGIN}
+    headers = {"Origin": lab_origin}
     assert client.post(path, data={**data, "csrf_token": "wrong"}, headers=headers).status_code == 400
     assert service.mutations == 0
     result = client.post(path, data={**data, "csrf_token": "account-csrf"}, headers=headers)
-    assert result.status_code == 303 and result.headers["location"] == path
+    assert result.status_code == 303 and result.headers["location"] == "/oauth2/account#phone"
+    assert service.mutations == 1
+    expired = client.post(
+        path,
+        data={**data, "action": "remove", "csrf_token": "account-csrf"},
+        headers=headers,
+    )
+    assert expired.status_code == 401
+    assert "/login?prompt=login&amp;return_to=account" in expired.text
+    assert "요청을 다시 진행해 주세요" in expired.text
     assert service.mutations == 1

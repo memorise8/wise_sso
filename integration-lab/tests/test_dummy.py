@@ -144,6 +144,8 @@ def test_full_login_pkce_cookie_session_and_replay(rp):
     home = client.get("/")
     assert "user@lab.invalid" in home.text and "lab-customer:user" in home.text
     assert "opaque-private-token" not in home.text
+    assert "/oauth2/account" in home.text
+    assert "내 정보 · 소셜 계정과 휴대전화 관리" in home.text
     assert home.headers["cache-control"] == "no-store"
     count = len(calls)
     assert finish(client, params).status_code == 400
@@ -235,3 +237,19 @@ def test_login_passes_bounded_reauthentication_options(rp, params):
 def test_login_rejects_untrusted_options(rp, query):
     response = rp[1].get("/login?" + query, follow_redirects=False)
     assert response.status_code == 400
+
+
+def test_account_reauthentication_returns_only_to_fixed_sso_page(rp):
+    _, client, _, nonce, _ = rp
+
+    assert client.get("/login?prompt=login&return_to=https://example.test").status_code == 400
+    assert client.get("/login?return_to=account").status_code == 400
+    start = client.get("/login?prompt=login&return_to=account", follow_redirects=False)
+    assert start.status_code == 303
+    params = parse_qs(urlsplit(start.headers["location"]).query)
+    assert params["prompt"] == ["login"]
+    assert "return_to" not in params
+    nonce[0] = params["nonce"][0]
+    result = finish(client, params)
+    assert result.status_code == 303
+    assert result.headers["location"] == "https://localhost:4444/oauth2/account#phone"

@@ -176,6 +176,13 @@ def build_oidc_app(
     """Build the full-path OIDC application used by the outer dispatch middleware."""
 
     origin = _canonical_origin(public_origin)
+    lab_customer_origin = {
+        "https://auth-lab.wiseaccounting.co.kr": "https://customer-test.wiseaccounting.co.kr",
+        "https://localhost:4444": "https://localhost:4445",
+    }.get(origin)
+    lab_customer_login = (
+        f"{lab_customer_origin}/login?prompt=login" if lab_customer_origin else None
+    )
     if len(set(providers)) != len(providers) or any(
         provider not in OAUTH_PROVIDERS for provider in providers
     ):
@@ -500,15 +507,27 @@ def build_oidc_app(
 
     @app.get("/oauth2/account", include_in_schema=False)
     async def account_methods(request: Request) -> Response:
+        return await render_account(request)
+
+    async def render_account(
+        request: Request, *, message: str = "", status: int = 200
+    ) -> Response:
         if account_service is None:
             return _login_error_page("계정 설정을 사용할 수 없습니다.", 404)
         try:
-            csrf, connected, welcome = await account_service.account_social_methods(
+            account = await account_service.account_social_methods(
                 request.cookies.get(SSO_COOKIE_NAME)
             )
         except OidcServiceError as error:
+            if error.error == "login_required" and lab_customer_login:
+                return _account_error_page(
+                    "내 정보", error.description, error.status_code,
+                    reauth_url=lab_customer_login,
+                )
             return _login_error_page(error.description, error.status_code)
-        buttons = []
+        csrf, connected, welcome = account.csrf, account.providers, account.welcome
+        social_rows: list[str] = []
+        phone_section = ""
         for provider in OAUTH_PROVIDERS:
             if provider not in connected and provider not in providers:
                 continue
@@ -517,42 +536,75 @@ def build_oidc_app(
             action = "unlink" if provider in connected else "link"
             label = "연결 해제" if action == "unlink" else "연결"
             name = {"google": "Google", "naver": "네이버", "kakao": "카카오"}[provider]
-            buttons.append(
-                f'<form method="post" action="/oauth2/account/{action}">'
+            state = (
+                '<span class="badge" data-status="ACTIVE">연결됨</span>'
+                if provider in connected else '<span class="badge">연결 안 됨</span>'
+            )
+            social_rows.append(
+                f'<form class="account-row" method="post" action="/oauth2/account/{action}">'
+                f'<div class="account-provider"><strong>{name}</strong>{state}</div>'
                 f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
                 f'<input type="hidden" name="provider" value="{provider}">'
-                f'<button type="submit">{name} {label}</button></form>'
+                f'<button class="secondary-button" type="submit">{name} {label}</button></form>'
             )
         if not welcome and getattr(account_service, "phone_verification_enabled", False):
-            buttons.append('<p><a href="/oauth2/account/phone">내 개인정보 · 휴대전화 인증</a></p>')
+            try:
+                phone_csrf, phone = await account_service.account_phone(
+                    request.cookies.get(SSO_COOKIE_NAME)
+                )
+            except OidcServiceError as error:
+                if error.status_code != 403:
+                    phone_section = (
+                        '<p class="attention" role="alert">'
+                        '휴대전화 인증 정보를 불러올 수 없습니다.</p>'
+                    )
+            else:
+                phone_section = _phone_section(phone_csrf, phone, message=message)
+        welcome_note = ""
+        continue_form = ""
         if welcome:
-            buttons.insert(
-                0,
-                "<p>Google·네이버·카카오 중 다른 방법으로 가입한 적이 있나요?</p>"
-                "<p>연결할 방법을 선택하거나 서비스로 계속할 수 있습니다. "
-                "이미 다른 계정에서 쓰는 방법은 그 계정에서 먼저 해제해 주세요.</p>",
+            welcome_note = (
+                '<p class="panel-lead">Google·네이버·카카오 중 다른 방법으로 가입한 적이 있나요? '
+                "이미 다른 계정에 연결된 방법은 그 계정에서 먼저 해제해 주세요.</p>"
             )
-            buttons.append(
+            continue_form = (
                 '<form method="post" action="/oauth2/account/continue">'
                 f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
-                '<button type="submit">서비스로 계속하기</button></form>'
+                '<button class="primary-button" type="submit">서비스로 계속하기</button></form>'
             )
+        back_link = ""
+        if lab_customer_origin and not welcome:
+            back_link = (
+                f'<a class="secondary-button account-back" '
+                f'href="{html.escape(lab_customer_origin, quote=True)}/">'
+                '외부 고객용 더미로 돌아가기</a>'
+            )
+        social = "".join(social_rows) or '<p class="panel-lead">관리할 소셜 계정이 없습니다.</p>'
         return HTMLResponse(
-            '<!doctype html><html lang="ko"><meta charset="utf-8">'
-            "<title>로그인 방법 관리</title><h1>로그인 방법 관리</h1>"
-            + "".join(buttons)
-            + "</html>"
+            '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            '<link rel="stylesheet" href="/assets/admin-dashboard.css?v=20261115-security-highlight">'
+            '<link rel="stylesheet" href="/assets/account.css?v=2">'
+            '<title>내 정보 · Wise Accounting</title></head><body>'
+            '<main class="account-shell"><header class="topbar account-topbar">'
+            '<div><p class="eyebrow">Wise Accounting 통합계정</p><h1>내 정보</h1></div>'
+            f'{back_link}</header>'
+            '<section class="panel account-card" aria-labelledby="account-identity-heading">'
+            '<h2 id="account-identity-heading">현재 로그인한 계정</h2>'
+            '<dl class="account-identity">'
+            f'<div><dt>이름</dt><dd>{html.escape(account.name or "미등록")}</dd></div>'
+            f'<div><dt>이메일</dt><dd>{html.escape(account.email or "미등록")}</dd></div>'
+            '</dl></section>'
+            '<section class="panel account-card" aria-labelledby="account-social-heading">'
+            '<h2 id="account-social-heading">로그인 방법 관리</h2>'
+            f'{welcome_note}<div class="account-rows">{social}</div>{continue_form}</section>'
+            f'{phone_section}</main></body></html>',
+            status_code=status,
         )
 
     @app.get("/oauth2/account/phone", include_in_schema=False)
-    async def account_phone(request: Request) -> Response:
-        if account_service is None:
-            return _account_error_page("휴대전화 인증", "이 기능을 사용할 수 없습니다.", 404)
-        try:
-            csrf, view = await account_service.account_phone(request.cookies.get(SSO_COOKIE_NAME))
-        except OidcServiceError as error:
-            return _account_error_page("휴대전화 인증", error.description, error.status_code)
-        return _phone_page(csrf, view)
+    async def account_phone() -> Response:
+        return RedirectResponse("/oauth2/account#phone", status_code=303)
 
     @app.post("/oauth2/account/phone", include_in_schema=False)
     async def change_account_phone(request: Request) -> Response:
@@ -580,11 +632,17 @@ def build_oidc_app(
         except ParseError:
             return _account_error_page(title, "요청을 확인할 수 없습니다.", 400)
         except OidcServiceError as error:
+            if error.error == "login_required" and lab_customer_login:
+                return _account_error_page(
+                    title,
+                    f"{error.description} 다시 로그인한 뒤 내 정보에서 요청을 다시 진행해 주세요.",
+                    error.status_code,
+                    reauth_url=f"{lab_customer_login}&return_to=account",
+                )
             return _account_error_page(title, error.description, error.status_code)
         except PhoneVerificationError as error:
-            csrf, view = await account_service.account_phone(token)
-            return _phone_page(csrf, view, message=str(error), status=error.status)
-        return RedirectResponse("/oauth2/account/phone", status_code=303)
+            return await render_account(request, message=str(error), status=error.status)
+        return RedirectResponse("/oauth2/account#phone", status_code=303)
 
     @app.post("/oauth2/account/{action}", include_in_schema=False)
     async def change_account_method(action: str, request: Request) -> Response:
@@ -1020,48 +1078,65 @@ def _social_signup_page(
     )
 
 
-def _phone_page(
-    csrf: str, view: PhoneView, *, message: str = "", status: int = 200
-) -> HTMLResponse:
+def _phone_section(csrf: str, view: PhoneView, *, message: str = "") -> str:
     def form(action: str, label: str, fields: str = "") -> str:
+        style = {
+            "send": "primary-button", "verify": "primary-button", "remove": "danger-button"
+        }.get(action, "secondary-button")
         return (
-            '<form method="post" action="/oauth2/account/phone">'
+            '<form class="account-form" method="post" action="/oauth2/account/phone">'
             f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
             f'<input type="hidden" name="request_id" value="{secrets.token_urlsafe(18)}">'
             f'<input type="hidden" name="action" value="{action}">'
-            f'{fields}<button type="submit">{label}</button></form>'
+            f'{fields}<button class="{style}" type="submit">{label}</button></form>'
         )
 
     def local_time(value: datetime) -> str:
         return value.astimezone(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M:%S KST")
 
     content = [
-        '<!doctype html><html lang="ko"><meta charset="utf-8">',
-        '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        '<title>휴대전화 인증</title><h1>내 개인정보</h1><h2>휴대전화 인증</h2>',
-        '<p>Wise Lab 테스트 번호 010-0000-0000~010-0000-0009를 사용할 수 있습니다.</p>',
+        '<section id="phone" class="panel account-card" aria-labelledby="account-phone-heading">',
+        '<h2 id="account-phone-heading">휴대전화 인증</h2>',
+        '<p class="panel-lead">Wise Lab 테스트 번호 010-0000-0000~010-0000-0009를 '
+        '사용할 수 있습니다.</p>',
     ]
     if message:
-        content.append(f'<p role="alert">{html.escape(message)}</p>')
+        content.append(f'<p class="attention" role="alert">{html.escape(message)}</p>')
     if view.registered and view.verified_at:
         content.extend((
-            f'<p>인증 완료 · {view.registered} · {local_time(view.verified_at)}</p>',
-            form("remove", "등록 번호 삭제"),
+            '<div class="account-row account-phone-state"><div>',
+            f'<strong>{view.registered}</strong> '
+            '<span class="badge" data-status="ACTIVE">인증 완료</span>',
+            f'<p class="panel-lead">마지막 인증 {local_time(view.verified_at)}</p></div>',
+            '</div>',
+            '<details class="account-phone-delete"><summary>등록 번호 삭제</summary>',
+            '<p class="panel-lead">등록한 번호와 마지막 인증 시각을 삭제할까요?</p>',
+            form("remove", "번호 삭제 확인"),
+            '</details>',
         ))
     else:
         content.append("<p>등록된 번호가 없습니다.</p>")
+    if view.registered:
+        content.append(
+            '<h3>새 번호로 변경</h3>'
+            '<p class="panel-lead">새 번호를 인증하면 기존 번호가 변경됩니다.</p>'
+        )
+    field_label = "새 휴대전화 번호" if view.registered else "휴대전화 번호"
     content.append(form(
         "send",
         "인증번호 발급",
-        '<label>휴대전화 번호 <input name="value" type="tel" maxlength="24" required></label>',
+        f'<label>{field_label} <input name="value" type="tel" autocomplete="tel" '
+        'placeholder="010-0000-0000" maxlength="24" required></label>',
     ))
     if view.pending and view.expires_at is not None and view.resend_at is not None:
         expiry = local_time(datetime.fromtimestamp(view.expires_at, ZoneInfo("UTC")))
         next_send = local_time(datetime.fromtimestamp(view.resend_at, ZoneInfo("UTC")))
         content.extend((
-            f'<p>인증 대기 · {view.pending}</p>',
-            f'<p>만료 {expiry} · 재발송 가능 {next_send}</p>',
-            f'<p>랩 수신함 · <code>{view.lab_code}</code></p>',
+            '<div class="account-inbox">',
+            f'<p><strong>인증 대기</strong> · {view.pending}</p>',
+            f'<p class="panel-lead">만료 {expiry} · 재발송 가능 {next_send}</p>',
+            f'<p>랩 수신함 <code>{html.escape(view.lab_code or "")}</code></p>',
+            '</div>',
             form(
                 "verify", "인증 확인",
                 '<label>인증번호 <input name="value" inputmode="numeric"'
@@ -1069,11 +1144,17 @@ def _phone_page(
             ),
             form("resend", "인증번호 재발송"),
         ))
-    content.append('<p><a href="/oauth2/account">계정 설정으로 돌아가기</a></p></html>')
-    return HTMLResponse("".join(content), status_code=status)
+    content.append("</section>")
+    return "".join(content)
 
 
-def _account_error_page(title: str, message: str, status_code: int) -> HTMLResponse:
+def _account_error_page(
+    title: str, message: str, status_code: int, *, reauth_url: str | None = None
+) -> HTMLResponse:
+    link = (
+        f'<p><a href="{html.escape(reauth_url, quote=True)}">다시 로그인</a></p>'
+        if reauth_url else '<p><a href="/oauth2/account">로그인 방법 관리로 돌아가기</a></p>'
+    )
     return HTMLResponse(
         '<!doctype html><html lang="ko"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -1081,7 +1162,7 @@ def _account_error_page(title: str, message: str, status_code: int) -> HTMLRespo
         f'<title>{html.escape(title)}</title><main class="auth-shell">'
         f'<section class="auth-panel"><h1>{html.escape(title)}</h1>'
         f"<p>{html.escape(message)}</p>"
-        '<p><a href="/oauth2/account">로그인 방법 관리로 돌아가기</a></p>'
+        f"{link}"
         "</section></main></html>",
         status_code=status_code,
     )

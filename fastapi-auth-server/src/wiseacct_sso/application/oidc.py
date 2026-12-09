@@ -208,6 +208,15 @@ class OidcServiceError(Exception):
         self.www_authenticate = www_authenticate
 
 
+@dataclass(frozen=True, slots=True)
+class AccountOverview:
+    csrf: str = field(repr=False)
+    providers: tuple[str, ...]
+    welcome: bool
+    name: str | None = field(repr=False)
+    email: str | None = field(repr=False)
+
+
 class OidcService:
     """OIDC provider service with explicitly enabled customer signup."""
 
@@ -1253,12 +1262,18 @@ class OidcService:
             and await self._redis().get_raw(self._account_welcome_key(token)) is not None
         )
 
-    async def account_social_methods(self, token: str | None) -> tuple[str, tuple[str, ...], bool]:
+    async def account_social_methods(self, token: str | None) -> AccountOverview:
         session = await self._account_session(token)
         async with self._database().engine.begin() as connection:
             user = await self._account_user(connection, session)
             providers = await self._identities.social_providers(connection, user.id)
-        return session.csrf, providers, await self._has_account_welcome(token)
+        return AccountOverview(
+            csrf=session.csrf,
+            providers=providers,
+            welcome=await self._has_account_welcome(token),
+            name=user.name,
+            email=user.email,
+        )
 
     async def continue_social_signup(
         self, token: str | None, csrf: str, context: OidcRequestContext
