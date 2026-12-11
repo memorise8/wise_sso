@@ -123,3 +123,62 @@ def test_expired_code_cannot_change_registered_number() -> None:
         connection.execute.assert_not_awaited()
 
     asyncio.run(run())
+
+
+def test_sens_uses_browser_number_and_hides_inbox(monkeypatch) -> None:
+    import base64
+    import hmac
+    import json
+
+    import httpx
+
+    from wiseacct_sso.infrastructure.sens_sms import SensSmsSender, SensSmsSettings
+
+    async def run() -> None:
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(202)
+
+        client_factory = httpx.AsyncClient
+        monkeypatch.setattr(
+            httpx, "AsyncClient",
+            lambda **_: client_factory(transport=httpx.MockTransport(respond)),
+        )
+        redis = _redis()
+        connection = AsyncMock()
+        connection.execute.return_value = Mock()
+        connection.execute.return_value.one_or_none.return_value = None
+        sender = SensSmsSender(SensSmsSettings.model_validate({
+            "service_id": "ncp:sms:kr:example:lab",
+            "sender_number": "0621234567",
+            "access_key": "dummy-access",
+            "secret_key": "dummy-secret",
+        }))
+        phone = PhoneVerification("ef" * 32, sens=sender)
+        issued = ("user", "session", "address")
+        with pytest.raises(PhoneVerificationError, match="형식"):
+            await phone.issue(redis, *issued, "invalid", "02-123-4567")
+        assert not requests
+        await phone.issue(redis, *issued, "approved", "010-1234-5678")
+        request, = requests
+        body = json.loads(request.content)
+        assert body["messages"] == [{"to": "01012345678"}]
+        assert body["from"] == "0621234567"
+        assert body["type"] == "SMS"
+        signing_input = (
+            f"POST {request.url.path}\n{request.headers['x-ncp-apigw-timestamp']}\ndummy-access"
+        )
+        expected = base64.b64encode(hmac.digest(b"dummy-secret", signing_input.encode(), "sha256"))
+        assert request.headers["x-ncp-apigw-signature-v2"] == expected.decode()
+        view = await phone.view(connection, redis, "user", "session")
+        assert view.sends_sms
+        assert view.lab_code is None
+        await phone.verify(connection, redis, "user", "session", body["content"].split()[-1])
+        await phone.issue(
+            redis, "another-user", "other-session", "address", "second", "01023456789"
+        )
+        assert json.loads(requests[-1].content)["messages"] == [{"to": "01023456789"}]
+
+    asyncio.run(run())

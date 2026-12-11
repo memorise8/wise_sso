@@ -579,6 +579,11 @@ def build_oidc_app(
                 f'href="{html.escape(lab_customer_origin, quote=True)}/">'
                 '외부 고객용 더미로 돌아가기</a>'
             )
+        elif origin == "https://auth.wiseaccounting.co.kr" and not welcome:
+            back_link = (
+                '<a class="secondary-button account-back" href="https://fantra.co.kr/">'
+                'FANTRA로 돌아가기</a>'
+            )
         social = "".join(social_rows) or '<p class="panel-lead">관리할 소셜 계정이 없습니다.</p>'
         return HTMLResponse(
             '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
@@ -1097,6 +1102,8 @@ def _phone_section(csrf: str, view: PhoneView, *, message: str = "") -> str:
     content = [
         '<section id="phone" class="panel account-card" aria-labelledby="account-phone-heading">',
         '<h2 id="account-phone-heading">휴대전화 인증</h2>',
+        '<p class="panel-lead">입력한 휴대전화 번호로 인증 문자를 보냅니다.</p>'
+        if view.sends_sms else
         '<p class="panel-lead">Wise Lab 테스트 번호 010-0000-0000~010-0000-0009를 '
         '사용할 수 있습니다.</p>',
     ]
@@ -1135,6 +1142,8 @@ def _phone_section(csrf: str, view: PhoneView, *, message: str = "") -> str:
             '<div class="account-inbox">',
             f'<p><strong>인증 대기</strong> · {view.pending}</p>',
             f'<p class="panel-lead">만료 {expiry} · 재발송 가능 {next_send}</p>',
+            '<p>휴대전화로 받은 인증번호를 입력해 주세요.</p>'
+            if view.sends_sms else
             f'<p>랩 수신함 <code>{html.escape(view.lab_code or "")}</code></p>',
             '</div>',
             form(

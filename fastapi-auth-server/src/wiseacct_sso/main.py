@@ -56,6 +56,7 @@ from wiseacct_sso.infrastructure.oidc_state import (
 from wiseacct_sso.infrastructure.oidc_tokens import OidcAccessTokenStore, OidcIdTokenSigner
 from wiseacct_sso.infrastructure.redis import RedisOptions, RedisStateStore
 from wiseacct_sso.infrastructure.security import AsyncPasswordHasher, JwtTokenCodec
+from wiseacct_sso.infrastructure.sens_sms import SensSmsSender
 from wiseacct_sso.infrastructure.sso_sessions import SsoSessionStore
 from wiseacct_sso.lifecycle import LifecycleHooks, create_lifespan
 from wiseacct_sso.logging import configure_logging
@@ -276,7 +277,10 @@ def create_runtime_app() -> FastAPI:
             signup_mail=mail_service,
             signup_origin=settings.oidc_public_origin,
             phone_verification=(
-                PhoneVerification(settings.lab_phone_secret)
+                PhoneVerification(
+                    settings.lab_phone_secret,
+                    sens=SensSmsSender(settings.lab_phone_sens) if settings.lab_phone_sens else None,
+                )
                 if settings.lab_phone_secret is not None else None
             ),
         )

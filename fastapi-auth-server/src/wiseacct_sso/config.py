@@ -20,6 +20,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from wiseacct_sso.domain.fantra_roles import FANTRA_DEFAULT_ROLE_NAMES, is_fantra_service
+from wiseacct_sso.infrastructure.sens_sms import SensSmsSettings
 from wiseacct_sso.oidc_config import OidcClientPolicy, OidcClientRegistry, ServiceClientPolicy
 
 NonEmptyString = Annotated[str, StringConstraints(min_length=1)]
@@ -494,6 +495,9 @@ class Settings(BaseSettings):
         default=None, pattern=r"^[0-9a-f]{64}$",
         validation_alias="LAB_PHONE_SECRET", repr=False,
     )
+    lab_phone_sens: SensSmsSettings | None = Field(
+        default=None, validation_alias="LAB_PHONE_SENS_JSON", repr=False
+    )
     oidc_enabled: bool = Field(default=False, validation_alias="OIDC_ENABLED")
     oidc_clients: tuple[OidcClientPolicy, ...] = Field(
         default=(), validation_alias="OIDC_CLIENTS_JSON", repr=False
@@ -654,6 +658,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_cross_field_contract(self) -> Self:
+        if self.lab_phone_sens is not None and self.lab_phone_secret is None:
+            raise ValueError("LAB_PHONE_SENS_JSON requires LAB_PHONE_SECRET")
         if self.lab_phone_secret is not None and (
             self.node_env == "production"
             or not self.oidc_enabled

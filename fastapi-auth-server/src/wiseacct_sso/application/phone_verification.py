@@ -15,6 +15,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from wiseacct_sso.infrastructure.redis import RedisStateStore
+from wiseacct_sso.infrastructure.sens_sms import SensSmsError, SensSmsSender
 from wiseacct_sso.persistence.models import CustomerPhone, utc_now_ms
 
 _CODE_TTL = 300
@@ -58,6 +59,7 @@ class PhoneView:
     expires_at: int | None = None
     resend_at: int | None = None
     lab_code: str | None = field(default=None, repr=False)
+    sends_sms: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,14 +68,16 @@ class Challenge:
     number: str = field(repr=False)
     digest: str = field(repr=False)
     issued_at: int
-    delivery: str = field(repr=False)
+    delivery: str | None = field(repr=False)
+    sends_sms: bool = False
 
 
 class PhoneVerification:
-    def __init__(self, secret: str) -> None:
+    def __init__(self, secret: str, *, sens: SensSmsSender | None = None) -> None:
         self._secret = secret.encode("ascii")
         self._cipher = Fernet(self._derive_key())
         self._sender = FakeSmsSender()
+        self._sens = sens
 
     def _derive_key(self) -> bytes:
         return urlsafe_b64encode(hmac.digest(self._secret, b"phone encryption v1", "sha256"))
@@ -94,7 +98,9 @@ class PhoneVerification:
         if raw is None:
             return None
         challenge = Challenge(**json.loads(self._decrypt(raw)))
-        if not hmac.compare_digest(challenge.session, self._tag("session", token)):
+        if challenge.sends_sms != (self._sens is not None) or not hmac.compare_digest(
+            challenge.session, self._tag("session", token)
+        ):
             return None
         return challenge
 
@@ -111,7 +117,8 @@ class PhoneVerification:
             pending=mask_phone(pending.number) if pending else None,
             expires_at=pending.issued_at + _CODE_TTL if pending else None,
             resend_at=pending.issued_at + _RESEND_DELAY if pending else None,
-            lab_code=pending.delivery if pending else None,
+            lab_code=pending.delivery if pending and self._sens is None else None,
+            sends_sms=self._sens is not None,
         )
 
     async def issue(
@@ -132,7 +139,7 @@ class PhoneVerification:
             number = previous.number
         else:
             raise PhoneVerificationError("인증 요청이 만료되었습니다. 번호를 다시 입력해 주세요.")
-        if number not in _LAB_NUMBERS:
+        if self._sens is None and number not in _LAB_NUMBERS:
             raise PhoneVerificationError(
                 "Wise Lab 테스트 번호(010-0000-0000~0009)를 입력해 주세요."
             )
@@ -159,9 +166,18 @@ class PhoneVerification:
         code = f"{secrets.randbelow(1_000_000):06d}"
         while replaced and hmac.compare_digest(replaced.digest, self._tag("code", code)):
             code = f"{secrets.randbelow(1_000_000):06d}"
+        delivery = None
+        if self._sens is None:
+            delivery = self._sender.send(number, code)
+        else:
+            try:
+                await self._sens.send(number, code)
+            except SensSmsError:
+                raise PhoneVerificationError(
+                    "문자 발송을 확인하지 못했습니다. 잠시 후 재시도해 주세요.", 503
+                ) from None
         if raw is not None:
             await redis.consume(key)
-        delivery = self._sender.send(number, code)
         payload = self._encrypt(
             json.dumps(
                 {
@@ -170,6 +186,7 @@ class PhoneVerification:
                     "digest": self._tag("code", code),
                     "issued_at": int(time.time()),
                     "delivery": delivery,
+                    "sends_sms": self._sens is not None,
                 }
             )
         )

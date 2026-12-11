@@ -744,3 +744,21 @@ def test_lab_phone_route_requires_origin_and_keeps_inbox_out_of_cache() -> None:
     assert "/login?prompt=login&amp;return_to=account" in expired.text
     assert "요청을 다시 진행해 주세요" in expired.text
     assert service.mutations == 1
+
+
+def test_production_account_opened_directly_has_fantra_return_link() -> None:
+    class AccountService(FakeOidcService):
+        async def account_social_methods(self, token: str | None) -> AccountOverview:
+            assert token == "account-session"
+            return AccountOverview("csrf", (), False, None, "user@example.test")
+
+    service = AccountService()
+    origin = "https://auth.wiseaccounting.co.kr"
+    app = build_oidc_app(
+        service=service, account_service=cast(OidcService, service), public_origin=origin
+    )
+    client = TestClient(app, base_url=origin)
+    client.cookies.set("__Host-wise_sso", "account-session")
+    account = client.get("/oauth2/account")
+    assert account.status_code == 200
+    assert 'href="https://fantra.co.kr/">FANTRA로 돌아가기</a>' in account.text
