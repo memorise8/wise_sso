@@ -498,6 +498,13 @@ class Settings(BaseSettings):
     lab_phone_sens: SensSmsSettings | None = Field(
         default=None, validation_alias="LAB_PHONE_SENS_JSON", repr=False
     )
+    phone_verification_secret: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$",
+        validation_alias="PHONE_VERIFICATION_SECRET", repr=False,
+    )
+    phone_sens: SensSmsSettings | None = Field(
+        default=None, validation_alias="PHONE_SENS_JSON", repr=False
+    )
     oidc_enabled: bool = Field(default=False, validation_alias="OIDC_ENABLED")
     oidc_clients: tuple[OidcClientPolicy, ...] = Field(
         default=(), validation_alias="OIDC_CLIENTS_JSON", repr=False
@@ -668,6 +675,14 @@ class Settings(BaseSettings):
             }
         ):
             raise ValueError("Lab phone verification requires the Wise Lab OIDC origin")
+        if (self.phone_verification_secret is None) != (self.phone_sens is None):
+            raise ValueError("Configure PHONE_VERIFICATION_SECRET and PHONE_SENS_JSON together")
+        if self.phone_sens is not None and (
+            self.node_env != "production"
+            or not self.oidc_enabled
+            or self.oidc_public_origin != "https://auth.wiseaccounting.co.kr"
+        ):
+            raise ValueError("Production phone verification requires the production OIDC origin")
         _absolute_http_url(self.jwt_issuer, "JWT_ISSUER")
         _absolute_http_url(self.frontend_redirect_url, "FRONTEND_REDIRECT_URL")
         _absolute_http_url(self.google_redirect_uri, "GOOGLE_REDIRECT_URI")

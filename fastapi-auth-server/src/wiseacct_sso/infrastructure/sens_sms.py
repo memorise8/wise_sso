@@ -51,7 +51,7 @@ class SensSmsSender:
                         "contentType": "COMM",
                         "countryCode": "82",
                         "from": self.settings.sender_number,
-                        "content": f"[Wise Lab] 인증번호: {code}",
+                        "content": f"[Wise SSO] 인증번호: {code}",
                         "messages": [{"to": recipient}],
                     },
                 )

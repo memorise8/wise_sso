@@ -261,6 +261,8 @@ def create_runtime_app() -> FastAPI:
     if settings.oidc_enabled:
         if settings.oidc_public_origin is None:
             raise ValueError("OIDC_PUBLIC_ORIGIN is required")
+        phone_secret = settings.phone_verification_secret or settings.lab_phone_secret
+        phone_sens = settings.phone_sens or settings.lab_phone_sens
         oidc_service = OidcService(
             database=runtime_database,
             passwords=AsyncPasswordHasher(),
@@ -278,10 +280,10 @@ def create_runtime_app() -> FastAPI:
             signup_origin=settings.oidc_public_origin,
             phone_verification=(
                 PhoneVerification(
-                    settings.lab_phone_secret,
-                    sens=SensSmsSender(settings.lab_phone_sens) if settings.lab_phone_sens else None,
+                    phone_secret,
+                    sens=SensSmsSender(phone_sens) if phone_sens is not None else None,
                 )
-                if settings.lab_phone_secret is not None else None
+                if phone_secret is not None else None
             ),
         )
         invitation_service = EmployeeInvitationService(
