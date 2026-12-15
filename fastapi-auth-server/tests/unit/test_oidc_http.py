@@ -741,7 +741,7 @@ def test_lab_phone_route_requires_origin_and_keeps_inbox_out_of_cache() -> None:
         headers=headers,
     )
     assert expired.status_code == 401
-    assert "/login?prompt=login&amp;return_to=account" in expired.text
+    assert 'href="/oauth2/account/login"' in expired.text
     assert "요청을 다시 진행해 주세요" in expired.text
     assert service.mutations == 1
 

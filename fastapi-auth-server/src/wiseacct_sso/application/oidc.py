@@ -174,6 +174,8 @@ class UserInfo:
 
 
 ADMIN_AUTH_MAX_AGE_SECONDS = 15 * 60
+ACCOUNT_BROWSER_CLIENT = "wise-sso-account"
+ACCOUNT_BROWSER_DESTINATION = "/oauth2/account"
 ADMIN_BROWSER_CLIENT = "wise-sso-admin"
 
 
@@ -468,6 +470,23 @@ class OidcService:
             raise RuntimeError("successful OIDC authentication lost its credential")
         return credential
 
+    async def account_login_start(self) -> AuthorizationStart:
+        csrf, binding = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        transaction = await self._transactions.create(
+            OidcAuthorizationTransactionCreateInput(
+                client_id=ACCOUNT_BROWSER_CLIENT,
+                redirect_uri=ACCOUNT_BROWSER_DESTINATION,
+                scopes=("openid",),
+                state=None,
+                nonce=None,
+                code_challenge=None,
+                code_challenge_method=None,
+                browser_binding=binding,
+                csrf_token=csrf,
+            )
+        )
+        return AuthorizationStart(transaction, csrf, binding)
+
     async def admin_login_start(self, redirect_uri: str) -> AuthorizationStart:
         csrf, binding = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         transaction = await self._transactions.create(
@@ -715,6 +734,7 @@ class OidcService:
             )
         signup_enabled = (
             not transaction.admin_browser
+            and transaction.client_id != ACCOUNT_BROWSER_CLIENT
             and self._client(transaction.client_id).allow_social_signup
             and self._redis is not None
             and self._signup_mail is not None
@@ -1073,7 +1093,8 @@ class OidcService:
         existing_session: SsoSession | None = None,
         verified_password_hash: str | None = None,
     ) -> AuthorizationResult:
-        client = self._client(transaction.client_id)
+        account_login = transaction.client_id == ACCOUNT_BROWSER_CLIENT
+        client = None if account_login else self._client(transaction.client_id)
         prepared_code: str | None = None
         prepared_session: str | None = None
         auth_time = (
@@ -1105,14 +1126,26 @@ class OidcService:
                         raise OidcServiceError(
                             "login_required", "Credentials changed; authenticate again"
                         )
-                identity, denial = self._eligible_identity(user, client)
-                if identity is None:
+                if client is None:
+                    denial = self._login_denial(user)
+                    if (
+                        denial is None
+                        and login_method == "oauth"
+                        and self._admin_reader_eligible(user)
+                    ):
+                        raise OidcServiceError(
+                            "access_denied", "관리자 계정은 이메일과 비밀번호로 로그인해 주세요.",
+                            status_code=403,
+                        )
+                else:
+                    _, denial = self._eligible_identity(user, client)
+                if denial is not None:
                     await self._create_audit(
                         connection,
                         event_type="oidc_authorize",
                         outcome="failure",
                         user_id=user_id,
-                        client_id=client.client_id,
+                        client_id=transaction.client_id,
                         reason_code=denial,
                         context=context,
                         provider=provider,
@@ -1122,19 +1155,20 @@ class OidcService:
                         await self._password_store.mark_login_success(
                             connection, user_id=user_id, updated_at=utc_now_ms()
                         )
-                    prepared_code = await self._codes.create(
-                        OidcAuthorizationCodeCreateInput(
-                            client_id=client.client_id,
-                            redirect_uri=transaction.redirect_uri,
-                            user_id=user_id,
-                            scopes=transaction.scopes,
-                            nonce=transaction.nonce,
-                            code_challenge=transaction.code_challenge,
-                            code_challenge_method=transaction.code_challenge_method,
-                            auth_time=auth_time,
-                            session_version=user.session_version if user is not None else None,
+                    if client is not None:
+                        prepared_code = await self._codes.create(
+                            OidcAuthorizationCodeCreateInput(
+                                client_id=transaction.client_id,
+                                redirect_uri=transaction.redirect_uri,
+                                user_id=user_id,
+                                scopes=transaction.scopes,
+                                nonce=transaction.nonce,
+                                code_challenge=transaction.code_challenge,
+                                code_challenge_method=transaction.code_challenge_method,
+                                auth_time=auth_time,
+                                session_version=user.session_version if user is not None else None,
+                            )
                         )
-                    )
                     if self._sessions is not None and existing_session is None:
                         if user is None:
                             raise RuntimeError("Missing authenticated user")
@@ -1146,7 +1180,7 @@ class OidcService:
                         event_type="oidc_authorize",
                         outcome="success",
                         user_id=user_id,
-                        client_id=client.client_id,
+                        client_id=transaction.client_id,
                         reason_code=None,
                         context=context,
                         provider=provider,
@@ -1156,13 +1190,19 @@ class OidcService:
                         await self._sessions.revoke(context.session_token)
         except Exception:
             if prepared_code is not None:
-                await self._best_effort_consume_code(prepared_code, client.client_id)
+                await self._best_effort_consume_code(prepared_code, transaction.client_id)
             if prepared_session is not None and self._sessions is not None:
                 try:
                     await self._sessions.revoke(prepared_session)
                 except Exception as error:
                     self._report_cleanup_failure("revoke_sso_session", error)
             raise
+        if account_login and prepared_session is not None:
+            return AuthorizationResult(
+                ACCOUNT_BROWSER_DESTINATION,
+                session_token=prepared_session,
+                session_max_age=SSO_SESSION_TTL_SECONDS,
+            )
         if prepared_code is None:
             raise OidcServiceError("access_denied", "Account is not eligible", status_code=403)
         return AuthorizationResult(
@@ -1232,9 +1272,11 @@ class OidcService:
         session = await self._account_session(token, csrf, mutation=action is not None)
         async with self._database().engine.begin() as connection:
             user = await self._account_user(connection, session)
-            if user.user_type != "CUSTOMER":
+            if user.user_type != "CUSTOMER" and not self._admin_eligible(user):
                 raise OidcServiceError(
-                    "access_denied", "고객 계정에서만 사용할 수 있습니다.", status_code=403
+                    "access_denied",
+                    "고객 또는 관리자 계정에서 사용할 수 있습니다.",
+                    status_code=403,
                 )
             redis = self._redis()
             if action in {"send", "resend"}:
@@ -1647,16 +1689,22 @@ class OidcService:
             result[user_id] = entries
         return {"users": result}
 
+    def _login_denial(self, user: OidcUserRecord | None) -> str | None:
+        if user is None or user.status is not PersistenceUserStatus.ACTIVE:
+            return "OIDC_USER_INACTIVE"
+        now = datetime.fromtimestamp(self._clock_ms() / 1000, UTC).replace(tzinfo=None)
+        if is_expired(user.account_expires_at, now):
+            return "OIDC_ACCOUNT_EXPIRED"
+        if not user.email or not user.email_verified:
+            return "OIDC_EMAIL_UNVERIFIED"
+        return None
+
     def _eligible_identity(
         self, user: OidcUserRecord | None, client: OidcClientPolicy
     ) -> tuple[OidcIdentity | None, str | None]:
-        if user is None or user.status is not PersistenceUserStatus.ACTIVE:
-            return None, "OIDC_USER_INACTIVE"
-        now = datetime.fromtimestamp(self._clock_ms() / 1000, UTC).replace(tzinfo=None)
-        if is_expired(user.account_expires_at, now):
-            return None, "OIDC_ACCOUNT_EXPIRED"
-        if not user.email or not user.email_verified:
-            return None, "OIDC_EMAIL_UNVERIFIED"
+        denial = self._login_denial(user)
+        if denial is not None or user is None or not user.email:
+            return None, denial or "OIDC_EMAIL_UNVERIFIED"
         if (
             client.allowed_user_types is not None
             and (user.user_type or "UNCLASSIFIED") not in client.allowed_user_types
@@ -1684,7 +1732,7 @@ class OidcService:
         return identity, None
 
     def _client(self, client_id: str) -> OidcClientPolicy:
-        client = self._clients.get(client_id)
+        client = None if client_id == ACCOUNT_BROWSER_CLIENT else self._clients.get(client_id)
         if client is None:
             raise OidcServiceError("invalid_request", "Unknown client")
         return client

@@ -18,7 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from wiseacct_sso.api.dependencies import Phase6Services
 from wiseacct_sso.api.middleware import SecurityHeadersMiddleware
 from wiseacct_sso.api.oidc import build_oidc_app
-from wiseacct_sso.application.oidc import OidcService
+from wiseacct_sso.application.oidc import OidcService, OidcServiceError
+from wiseacct_sso.application.phone_verification import PhoneVerification, PhoneView
 from wiseacct_sso.config import Settings
 from wiseacct_sso.domain.admin import AdminUserListInput, AdminUserPage, AdminUserProfile
 from wiseacct_sso.domain.users import UserStatus as DomainUserStatus
@@ -33,6 +34,7 @@ from wiseacct_sso.infrastructure.oidc_tokens import (
     OidcIdTokenIdentity,
     OidcIdTokenSigner,
 )
+from wiseacct_sso.infrastructure.redis import RedisStateStore
 from wiseacct_sso.infrastructure.security import DUMMY_PASSWORD_HASH, AsyncPasswordHasher
 from wiseacct_sso.infrastructure.sso_sessions import (
     SSO_COOKIE_NAME,
@@ -116,6 +118,9 @@ class Identities:
             user_type="EMPLOYEE",
         )
         self.lookups = 0
+
+    async def social_providers(self, connection: AsyncConnection, user_id: str) -> tuple[()]:
+        return ()
 
     async def lock_user(self, connection: AsyncConnection, *, user_id: str) -> OidcUserRecord:
         self.lookups += 1
@@ -288,6 +293,7 @@ class Rig:
                 build_oidc_app(
                     service=self.service,
                     public_origin=ORIGIN,
+                    account_service=self.service,
                     portal_service=self.service if portal else None,
                     admin_services=cast(Phase6Services, self.portal) if portal else None,
                 )
@@ -310,8 +316,10 @@ class Rig:
         params.update(changes)
         return cast(Response, self.client.get("/oauth2/authorize", params=params))
 
-    def login(self) -> Response:
-        started = self.authorize(prompt="login")
+    def login(self, *, account: bool = False) -> Response:
+        started = (
+            self.client.get("/oauth2/account/login") if account else self.authorize(prompt="login")
+        )
         assert started.status_code == 303
         page = self.client.get(started.headers["location"])
         transaction = re.search(r'name="transaction" value="([^"]+)"', page.text)
@@ -342,6 +350,60 @@ class Rig:
             },
         )
         return response
+
+
+def test_account_login_returns_to_account_with_a_browser_session_only() -> None:
+    rig = Rig()
+    entry = rig.client.get("/oauth2/account")
+    assert entry.status_code == 401
+    assert 'href="/oauth2/account/login">로그인</a>' in entry.text
+    assert rig.client.get(
+        "/oauth2/account/login", params={"return_to": "https://other.example.test/"}
+    ).status_code == 400
+    assert rig.authorize(client_id="wise-sso-account").status_code == 400
+
+    response = rig.login(account=True)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/oauth2/account"
+    assert SSO_COOKIE_NAME in rig.client.cookies
+    assert "employee@example.test" in rig.client.get(response.headers["location"]).text
+
+
+@pytest.mark.anyio
+async def test_account_phone_uses_admin_session_identity_for_phone_operations() -> None:
+    rig = Rig()
+    calls: list[str] = []
+
+    class Phone:
+        async def view(
+            self, connection: object, redis: object, user_id: str, token: str
+        ) -> PhoneView:
+            calls.append(user_id)
+            return PhoneView()
+
+        async def remove(self, connection: object, redis: object, user_id: str) -> None:
+            calls.append(user_id)
+
+    rig.service._phone_verification = cast(PhoneVerification, Phone())
+    rig.service._redis = lambda: cast(RedisStateStore, rig.redis)
+    token = await rig.sessions.create(rig.identities.user.id, 0, rig.now)
+    with pytest.raises(OidcServiceError) as denied:
+        await rig.service.account_phone(token)
+    assert denied.value.status_code == 403
+    assert not calls
+
+    rig.identities.user = replace(
+        rig.identities.user, roles=(RoleAssignment("sso", "admin"),)
+    )
+    csrf, _ = await rig.service.account_phone(token)
+    with pytest.raises(OidcServiceError):
+        await rig.service.account_phone(token, csrf="wrong", action="remove")
+    await rig.service.account_phone(token, csrf=csrf, action="remove")
+    rig.now += 301
+    with pytest.raises(OidcServiceError) as expired:
+        await rig.service.account_phone(token, csrf=csrf, action="remove")
+    assert expired.value.error == "login_required"
+    assert calls == [rig.identities.user.id, rig.identities.user.id]
 
 
 def test_interactive_cookie_is_secure_opaque_and_sso_does_not_reprompt() -> None:

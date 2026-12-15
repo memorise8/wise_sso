@@ -180,9 +180,6 @@ def build_oidc_app(
         "https://auth-lab.wiseaccounting.co.kr": "https://customer-test.wiseaccounting.co.kr",
         "https://localhost:4444": "https://localhost:4445",
     }.get(origin)
-    lab_customer_login = (
-        f"{lab_customer_origin}/login?prompt=login" if lab_customer_origin else None
-    )
     if len(set(providers)) != len(providers) or any(
         provider not in OAUTH_PROVIDERS for provider in providers
     ):
@@ -509,6 +506,26 @@ def build_oidc_app(
     async def account_methods(request: Request) -> Response:
         return await render_account(request)
 
+    @app.get("/oauth2/account/login", include_in_schema=False)
+    async def account_login(request: Request) -> Response:
+        if account_service is None:
+            return _login_error_page("계정 설정을 사용할 수 없습니다.", 404)
+        try:
+            _query(request, allowed=frozenset())
+            start = await account_service.account_login_start()
+        except ParseError:
+            return _account_error_page("내 정보", "올바르지 않은 로그인 요청입니다.", 400)
+        except OidcServiceError as error:
+            return _account_error_page(
+                "내 정보", "잠시 후 로그인해 주세요.", error.status_code,
+                reauth_url="/oauth2/account/login",
+            )
+        response = RedirectResponse(
+            f"/oauth2/login?{urlencode({'transaction': start.transaction_id})}", status_code=303,
+        )
+        _set_transaction_cookies(response, start)
+        return response
+
     async def render_account(
         request: Request, *, message: str = "", status: int = 200
     ) -> Response:
@@ -519,10 +536,11 @@ def build_oidc_app(
                 request.cookies.get(SSO_COOKIE_NAME)
             )
         except OidcServiceError as error:
-            if error.error == "login_required" and lab_customer_login:
+            if error.error == "login_required":
                 return _account_error_page(
-                    "내 정보", error.description, error.status_code,
-                    reauth_url=lab_customer_login,
+                    "내 정보", "로그인하면 내 정보를 확인할 수 있습니다.", error.status_code,
+                    reauth_url="/oauth2/account/login",
+                    login_label="로그인",
                 )
             return _login_error_page(error.description, error.status_code)
         csrf, connected, welcome = account.csrf, account.providers, account.welcome
@@ -637,12 +655,12 @@ def build_oidc_app(
         except ParseError:
             return _account_error_page(title, "요청을 확인할 수 없습니다.", 400)
         except OidcServiceError as error:
-            if error.error == "login_required" and lab_customer_login:
+            if error.error == "login_required":
                 return _account_error_page(
                     title,
                     f"{error.description} 다시 로그인한 뒤 내 정보에서 요청을 다시 진행해 주세요.",
                     error.status_code,
-                    reauth_url=f"{lab_customer_login}&return_to=account",
+                    reauth_url="/oauth2/account/login",
                 )
             return _account_error_page(title, error.description, error.status_code)
         except PhoneVerificationError as error:
@@ -1158,10 +1176,11 @@ def _phone_section(csrf: str, view: PhoneView, *, message: str = "") -> str:
 
 
 def _account_error_page(
-    title: str, message: str, status_code: int, *, reauth_url: str | None = None
+    title: str, message: str, status_code: int, *, reauth_url: str | None = None,
+    login_label: str = "다시 로그인",
 ) -> HTMLResponse:
     link = (
-        f'<p><a href="{html.escape(reauth_url, quote=True)}">다시 로그인</a></p>'
+        f'<p><a href="{html.escape(reauth_url, quote=True)}">{html.escape(login_label)}</a></p>'
         if reauth_url else '<p><a href="/oauth2/account">로그인 방법 관리로 돌아가기</a></p>'
     )
     return HTMLResponse(
