@@ -10,7 +10,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
-from typing import NoReturn, Protocol, cast
+from typing import NoReturn, Protocol, TypedDict, cast
 from urllib.parse import quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -18,7 +18,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.exceptions import HTTPException as StarletteHttpException
 
-from wiseacct_sso.api.dependencies import Phase6Services
+from wiseacct_sso.api.dependencies import Phase6Services, audit_context
+from wiseacct_sso.application.auth import PASSWORD_SIGNUP_PHONE_PATH, Phase5AuthService
 from wiseacct_sso.application.invitations import EmployeeInvitationService
 from wiseacct_sso.application.oidc import (
     AuthorizationRequest,
@@ -38,6 +39,7 @@ from wiseacct_sso.application.service_invitations import ServiceInvitationServic
 from wiseacct_sso.application.service_password_change import ServicePasswordChangeService
 from wiseacct_sso.domain.oauth import OAUTH_PROVIDERS, OAuthProvider
 from wiseacct_sso.domain.users import DomainError
+from wiseacct_sso.domain.verification import InvalidVerificationTokenError
 from wiseacct_sso.infrastructure.oidc_state import provider_state_transaction_id
 from wiseacct_sso.infrastructure.oidc_tokens import account_claims
 from wiseacct_sso.infrastructure.sso_sessions import SSO_COOKIE_NAME
@@ -142,6 +144,14 @@ class OidcHttpService(Protocol):
     ) -> None: ...
 
 
+class _SignupPhoneContext(TypedDict):
+    transaction_id: str
+    browser_binding: str
+    csrf_token: str
+    token: str
+    context: OidcRequestContext
+
+
 class OidcSignupHttpService(Protocol):
     async def send_social_signup_email(
         self, *, transaction_id: str, browser_binding: str, csrf_token: str, email: str
@@ -155,7 +165,20 @@ class OidcSignupHttpService(Protocol):
         csrf_token: str,
         token: str,
         context: OidcRequestContext,
-    ) -> AuthorizationResult: ...
+        phone_code: str | None = None,
+    ) -> AuthorizationResult | PhoneView: ...
+
+    async def social_signup_phone(
+        self,
+        *,
+        transaction_id: str,
+        browser_binding: str,
+        csrf_token: str,
+        token: str,
+        context: OidcRequestContext,
+        request_id: str | None = None,
+        number: str | None = None,
+    ) -> PhoneView: ...
 
 
 def build_oidc_app(
@@ -167,6 +190,7 @@ def build_oidc_app(
     invitation_service: EmployeeInvitationService | None = None,
     portal_service: OidcService | None = None,
     signup_service: OidcSignupHttpService | None = None,
+    password_signup_service: Phase5AuthService | None = None,
     account_service: OidcService | None = None,
     admin_services: Phase6Services | None = None,
     service_auth: ServiceClientAuth | None = None,
@@ -497,10 +521,130 @@ def build_oidc_app(
             return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
         except OidcServiceError as error:
             return _login_error_page(error.description, error.status_code)
+        if isinstance(result, PhoneView):
+            return _signup_phone_page(transaction, csrf, token, result)
         response = RedirectResponse(result.redirect_url, status_code=303)
         _set_session_cookie(response, result)
         _clear_transaction_cookies(response, transaction)
         return response
+
+    @app.post("/oauth2/social-signup/phone", include_in_schema=False)
+    async def social_signup_phone(request: Request) -> Response:
+        login_url = "https://fantra.co.kr/" if origin == "https://auth.wiseaccounting.co.kr" else "/login"
+        if signup_service is None:
+            return _login_error_page("가입 서비스를 사용할 수 없습니다.", 404)
+        try:
+            _require_origin(request, origin)
+            fields = ("transaction", "csrf_token", "token", "action", "value")
+            values = _required_fields(await _form(request, allowed=frozenset(fields)), fields[:-1])
+            transaction = _bounded(values["transaction"], 512)
+            csrf = _bounded(values["csrf_token"], 512)
+            token = _bounded(values["token"], 512)
+            binding, cookie_csrf = _transaction_cookies(request, transaction)
+            if not binding or cookie_csrf != csrf:
+                raise ParseError("invalid signup browser binding")
+            action = values["action"]
+            if action not in {"send", "resend", "verify"}:
+                raise ParseError("invalid signup phone action")
+            arguments: _SignupPhoneContext = {
+                "transaction_id": transaction,
+                "browser_binding": binding,
+                "csrf_token": csrf,
+                "token": token,
+                "context": _context(request),
+            }
+            try:
+                if action in {"send", "resend"}:
+                    view = await signup_service.social_signup_phone(
+                        **arguments,
+                        request_id=secrets.token_urlsafe(18),
+                        number=_bounded(values.get("value", ""), 32) if action == "send" else None,
+                    )
+                    return _signup_phone_page(transaction, csrf, token, view)
+                result = await signup_service.confirm_social_signup(
+                    **arguments, phone_code=_bounded(values.get("value", ""), 6)
+                )
+            except PhoneVerificationError as error:
+                view = await signup_service.social_signup_phone(**arguments)
+                return _signup_phone_page(
+                    transaction, csrf, token, view, message=str(error), status=error.status
+                )
+        except ParseError:
+            return _account_error_page(
+                "가입 휴대전화 인증",
+                "가입 요청을 확인할 수 없습니다. 로그인 화면에서 다시 시작해 주세요.",
+                400,
+                reauth_url=login_url,
+                login_label="로그인 화면으로 돌아가기",
+            )
+        except OidcServiceError as error:
+            return _account_error_page(
+                "가입 휴대전화 인증", error.description, error.status_code,
+                reauth_url=login_url, login_label="로그인 화면으로 돌아가기",
+            )
+        if isinstance(result, PhoneView):
+            return _signup_phone_page(transaction, csrf, token, result)
+        response = RedirectResponse(result.redirect_url, status_code=303)
+        _set_session_cookie(response, result)
+        _clear_transaction_cookies(response, transaction)
+        return response
+
+    if password_signup_service is not None:
+        password_service = password_signup_service
+
+        @app.api_route(PASSWORD_SIGNUP_PHONE_PATH, methods=["GET", "POST"], include_in_schema=False)
+        async def password_signup_phone(request: Request) -> Response:
+            error_page = "이메일 인증 링크가 만료됐거나 이미 사용됐습니다. 가입을 다시 시작해 주세요."
+            context = audit_context(request)
+            try:
+                if request.method == "GET":
+                    query = _query(request, allowed=frozenset({"token"}))
+                    token = _bounded(_required_fields(query, ("token",))["token"], 256)
+                    result = await password_service.password_signup_phone(token, context)
+                else:
+                    _require_origin(request, origin)
+                    keys = ("token", "action", "value")
+                    values = _required_fields(await _form(request, allowed=frozenset(keys)), keys[:-1])
+                    token = _bounded(values["token"], 256)
+                    action = values["action"]
+                    if action in {"send", "resend"}:
+                        number = _bounded(values.get("value", ""), 64) if action == "send" else None
+                        result = await password_service.password_signup_phone(
+                            token, context, number=number, request_id=secrets.token_urlsafe(18)
+                        )
+                    elif action == "verify":
+                        result = await password_service.password_signup_phone(
+                            token, context, code=_bounded(values.get("value", ""), 6)
+                        )
+                    else:
+                        raise ParseError("invalid phone action")
+            except (ParseError, InvalidVerificationTokenError):
+                return _account_error_page(
+                    "가입 휴대전화 인증", error_page, 400, reauth_url="/signup",
+                    login_label="회원가입으로 돌아가기",
+                )
+            except PhoneVerificationError as error:
+                try:
+                    view = await password_service.password_signup_phone(token, context)
+                except InvalidVerificationTokenError:
+                    return _account_error_page("가입 휴대전화 인증", error_page, 400)
+                if not isinstance(view, PhoneView):
+                    raise RuntimeError("Unexpected phone signup response")
+                return _signup_phone_page(
+                    None, None, token, view, message=str(error), status=error.status,
+                    action_url=PASSWORD_SIGNUP_PHONE_PATH,
+                )
+            if isinstance(result, PhoneView):
+                return _signup_phone_page(
+                    None, None, token, result, action_url=PASSWORD_SIGNUP_PHONE_PATH
+                )
+            if result.redirect_url:
+                return RedirectResponse(result.redirect_url, status_code=303)
+            destination = "https://fantra.co.kr/" if origin == "https://auth.wiseaccounting.co.kr" else "/login"
+            return _account_error_page(
+                "가입 완료", "이메일과 휴대전화 인증이 완료됐습니다.", 200,
+                reauth_url=destination, login_label="로그인하기",
+            )
 
     @app.get("/oauth2/account", include_in_schema=False)
     async def account_methods(request: Request) -> Response:
@@ -526,9 +670,20 @@ def build_oidc_app(
         _set_transaction_cookies(response, start)
         return response
 
+    def phone_notice_expired() -> Response:
+        login_url = (
+            "https://fantra.co.kr/" if origin == "https://auth.wiseaccounting.co.kr"
+            else "/oauth2/account/login"
+        )
+        return _account_error_page(
+            "휴대전화 인증", "로그인 요청이 만료됐습니다. 서비스에서 다시 로그인해 주세요.",
+            401, reauth_url=login_url,
+        )
+
     async def render_account(
         request: Request, *, message: str = "", status: int = 200
     ) -> Response:
+        from_phone_notice = request.query_params.get("notice") == "1"
         if account_service is None:
             return _login_error_page("계정 설정을 사용할 수 없습니다.", 404)
         try:
@@ -537,15 +692,20 @@ def build_oidc_app(
             )
         except OidcServiceError as error:
             if error.error == "login_required":
+                if from_phone_notice:
+                    return phone_notice_expired()
                 return _account_error_page(
                     "내 정보", "로그인하면 내 정보를 확인할 수 있습니다.", error.status_code,
                     reauth_url="/oauth2/account/login",
                     login_label="로그인",
                 )
             return _login_error_page(error.description, error.status_code)
+        if from_phone_notice and not account.phone_notice:
+            return phone_notice_expired()
         csrf, connected, welcome = account.csrf, account.providers, account.welcome
         social_rows: list[str] = []
         phone_section = ""
+        phone_registered = False
         for provider in OAUTH_PROVIDERS:
             if provider not in connected and provider not in providers:
                 continue
@@ -577,7 +737,10 @@ def build_oidc_app(
                         '휴대전화 인증 정보를 불러올 수 없습니다.</p>'
                     )
             else:
-                phone_section = _phone_section(phone_csrf, phone, message=message)
+                phone_registered = phone.registered is not None
+                phone_section = _phone_section(
+                    phone_csrf, phone, message=message, notice=account.phone_notice
+                )
         welcome_note = ""
         continue_form = ""
         if welcome:
@@ -590,14 +753,37 @@ def build_oidc_app(
                 f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
                 '<button class="primary-button" type="submit">서비스로 계속하기</button></form>'
             )
+        if account.phone_notice:
+            label = "서비스로 계속하기" if phone_registered else "나중에 하기"
+            return HTMLResponse(
+                '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                '<link rel="stylesheet" href="/assets/admin-dashboard.css">'
+                '<link rel="stylesheet" href="/assets/account.css?v=2">'
+                '<title>휴대전화 인증 · Wise Accounting</title></head><body>'
+                '<main class="account-shell" id="phone-notice">'
+                '<header class="topbar account-topbar"><div>'
+                '<p class="eyebrow">Wise Accounting 통합계정</p>'
+                '<h1>휴대전화 인증</h1></div></header>'
+                + (
+                    '<section class="panel account-card"><p>휴대전화 번호가 인증됐습니다.</p></section>'
+                    if phone_registered else phone_section
+                )
+                + '<section class="panel account-card">'
+                '<form method="post" action="/oauth2/account/continue">'
+                f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
+                f'<button class="secondary-button" type="submit">{label}</button>'
+                '</form></section></main></body></html>',
+                status_code=status,
+            )
         back_link = ""
-        if lab_customer_origin and not welcome:
+        if lab_customer_origin and not welcome and not account.phone_notice:
             back_link = (
                 f'<a class="secondary-button account-back" '
                 f'href="{html.escape(lab_customer_origin, quote=True)}/">'
                 '외부 고객용 더미로 돌아가기</a>'
             )
-        elif origin == "https://auth.wiseaccounting.co.kr" and not welcome:
+        elif origin == "https://auth.wiseaccounting.co.kr" and not welcome and not account.phone_notice:
             back_link = (
                 '<a class="secondary-button account-back" href="https://fantra.co.kr/">'
                 'FANTRA로 돌아가기</a>'
@@ -635,6 +821,7 @@ def build_oidc_app(
         if account_service is None or not account_service.phone_verification_enabled:
             return _account_error_page(title, "이 기능을 사용할 수 없습니다.", 404)
         token = request.cookies.get(SSO_COOKIE_NAME)
+        from_phone_notice = request.query_params.get("notice") == "1"
         try:
             _require_origin(request, origin)
             values = await _form(
@@ -644,6 +831,10 @@ def build_oidc_app(
             if action not in {"send", "resend", "verify", "remove"}:
                 raise ParseError("invalid phone action")
             form = _required_fields(values, ("csrf_token", "request_id"))
+            if from_phone_notice:
+                account = await account_service.account_social_methods(token)
+                if not account.phone_notice:
+                    return phone_notice_expired()
             await account_service.account_phone(
                 token,
                 csrf=_bounded(form["csrf_token"], 128),
@@ -656,6 +847,8 @@ def build_oidc_app(
             return _account_error_page(title, "요청을 확인할 수 없습니다.", 400)
         except OidcServiceError as error:
             if error.error == "login_required":
+                if from_phone_notice:
+                    return phone_notice_expired()
                 return _account_error_page(
                     title,
                     f"{error.description} 다시 로그인한 뒤 내 정보에서 요청을 다시 진행해 주세요.",
@@ -665,7 +858,10 @@ def build_oidc_app(
             return _account_error_page(title, error.description, error.status_code)
         except PhoneVerificationError as error:
             return await render_account(request, message=str(error), status=error.status)
-        return RedirectResponse("/oauth2/account#phone", status_code=303)
+        destination = (
+            "/oauth2/account?notice=1#phone-notice" if from_phone_notice else "/oauth2/account#phone"
+        )
+        return RedirectResponse(destination, status_code=303)
 
     @app.post("/oauth2/account/{action}", include_in_schema=False)
     async def change_account_method(action: str, request: Request) -> Response:
@@ -1101,13 +1297,69 @@ def _social_signup_page(
     )
 
 
-def _phone_section(csrf: str, view: PhoneView, *, message: str = "") -> str:
+def _signup_phone_page(
+    transaction: str | None,
+    csrf: str | None,
+    token: str,
+    view: PhoneView,
+    *,
+    message: str = "",
+    status: int = 200,
+    action_url: str = "/oauth2/social-signup/phone",
+) -> HTMLResponse:
+    fields = "".join(
+        f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
+        for name, value in (("transaction", transaction), ("csrf_token", csrf), ("token", token))
+        if value is not None
+    )
+    send = (
+        f'<form method="post" action="{html.escape(action_url, quote=True)}">'
+        f'{fields}<input type="hidden" name="action" value="send">'
+        '<label>휴대전화 번호 <input name="value" type="tel" autocomplete="tel" required></label>'
+        '<button type="submit">인증번호 발급</button></form>'
+    )
+    content = send
+    if view.pending:
+        inbox = (
+            f"<p>랩 수신함 <code>{html.escape(view.lab_code)}</code></p>"
+            if view.lab_code else ""
+        )
+        content = (
+            f'<p>{html.escape(view.pending)}로 발급했습니다.</p>{inbox}'
+            f'<form method="post" action="{html.escape(action_url, quote=True)}">'
+            f'{fields}<input type="hidden" name="action" value="verify">'
+            '<label>인증번호 <input name="value" inputmode="numeric"'
+            ' pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></label>'
+            '<button type="submit">인증하고 가입 계속하기</button></form>'
+            f'<form method="post" action="{html.escape(action_url, quote=True)}">'
+            f'{fields}<button name="action" value="resend" type="submit">인증번호 재발송</button></form>'
+            f'<details><summary>휴대전화 번호 변경</summary>{send}</details>'
+        )
+    notice = f'<p role="alert">{html.escape(message)}</p>' if message else ""
+    return HTMLResponse(
+        '<!doctype html><html lang="ko"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<link rel="stylesheet" href="/assets/auth.css?v=20261126a">'
+        '<title>가입 휴대전화 인증</title><main class="auth-shell">'
+        '<section class="auth-panel"><h1>가입 휴대전화 인증</h1>'
+        '<p>가입을 계속하려면 문자 인증을 완료해 주세요.</p>'
+        f'{notice}{content}</section></main></html>',
+        status_code=status,
+        headers={"referrer-policy": "origin"},
+    )
+
+
+def _phone_section(
+    csrf: str, view: PhoneView, *, message: str = "", notice: bool = False
+) -> str:
+    form_url = "/oauth2/account/phone?notice=1" if notice else "/oauth2/account/phone"
+
     def form(action: str, label: str, fields: str = "") -> str:
         style = {
             "send": "primary-button", "verify": "primary-button", "remove": "danger-button"
         }.get(action, "secondary-button")
         return (
-            '<form class="account-form" method="post" action="/oauth2/account/phone">'
+            f'<form class="account-form" method="post" action="{form_url}">'
             f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
             f'<input type="hidden" name="request_id" value="{secrets.token_urlsafe(18)}">'
             f'<input type="hidden" name="action" value="{action}">'

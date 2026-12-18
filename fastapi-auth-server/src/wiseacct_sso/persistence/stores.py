@@ -712,6 +712,14 @@ class EmailVerificationStore:
             handoff=handoff,
         )
 
+    async def is_pending_signup(
+        self, connection: AsyncConnection, *, user_id: str, lock: bool = False
+    ) -> bool:
+        query = select(User.c.status).where(User.c.id == user_id)
+        if lock:
+            query = query.with_for_update()
+        return await connection.scalar(query) == UserStatus.PENDING_EMAIL_VERIFICATION
+
     async def confirm(
         self,
         connection: AsyncConnection,

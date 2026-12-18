@@ -110,10 +110,20 @@ class PhoneVerification:
         row = (
             await connection.execute(select(CustomerPhone).where(CustomerPhone.c.userId == user_id))
         ).one_or_none()
-        pending = self._pending(await redis.get_raw(self._key("pending", user_id)), token)
+        pending_view = await self.pending_view(redis, user_id, token)
         return PhoneView(
             registered=mask_phone(self._decrypt(row.encryptedNumber)) if row else None,
             verified_at=row.verifiedAt.replace(tzinfo=UTC) if row else None,
+            pending=pending_view.pending,
+            expires_at=pending_view.expires_at,
+            resend_at=pending_view.resend_at,
+            lab_code=pending_view.lab_code,
+            sends_sms=pending_view.sends_sms,
+        )
+
+    async def pending_view(self, redis: RedisStateStore, user_id: str, token: str) -> PhoneView:
+        pending = self._pending(await redis.get_raw(self._key("pending", user_id)), token)
+        return PhoneView(
             pending=mask_phone(pending.number) if pending else None,
             expires_at=pending.issued_at + _CODE_TTL if pending else None,
             resend_at=pending.issued_at + _RESEND_DELAY if pending else None,
@@ -208,6 +218,12 @@ class PhoneVerification:
         token: str,
         code: str,
     ) -> None:
+        number = await self.consume_verified(redis, user_id, token, code)
+        await self.save_verified(connection, user_id, number)
+
+    async def consume_verified(
+        self, redis: RedisStateStore, user_id: str, token: str, code: str
+    ) -> str:
         key = self._key("pending", user_id)
         raw = await redis.get_raw(key)
         challenge = self._pending(raw, token)
@@ -226,8 +242,13 @@ class PhoneVerification:
             raise PhoneVerificationError("인증번호가 올바르지 않습니다.")
         if await redis.consume_if_exact(key, raw) is None:
             raise PhoneVerificationError("인증 요청이 만료되었습니다. 번호를 다시 입력해 주세요.")
+        return challenge.number
+
+    async def save_verified(
+        self, connection: AsyncConnection, user_id: str, number: str
+    ) -> None:
         values = {
-            "encryptedNumber": self._encrypt(challenge.number),
+            "encryptedNumber": self._encrypt(number),
             "verifiedAt": utc_now_ms(),
         }
         await connection.execute(

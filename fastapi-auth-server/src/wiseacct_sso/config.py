@@ -502,6 +502,7 @@ class Settings(BaseSettings):
         default=None, pattern=r"^[0-9a-f]{64}$",
         validation_alias="PHONE_VERIFICATION_SECRET", repr=False,
     )
+    phone_signup_required: bool = Field(default=False, validation_alias="PHONE_SIGNUP_REQUIRED")
     phone_sens: SensSmsSettings | None = Field(
         default=None, validation_alias="PHONE_SENS_JSON", repr=False
     )
@@ -675,6 +676,10 @@ class Settings(BaseSettings):
             }
         ):
             raise ValueError("Lab phone verification requires the Wise Lab OIDC origin")
+        if self.phone_signup_required and (
+            self.phone_sens is None or self.phone_verification_secret is None
+        ):
+            raise ValueError("PHONE_SIGNUP_REQUIRED requires production SENS settings")
         if (self.phone_verification_secret is None) != (self.phone_sens is None):
             raise ValueError("Configure PHONE_VERIFICATION_SECRET and PHONE_SENS_JSON together")
         if self.phone_sens is not None and (
@@ -729,6 +734,12 @@ class Settings(BaseSettings):
             client_ids.add(client.client_id)
 
         OidcClientRegistry(self.oidc_clients)
+        if self.phone_signup_required and not any(
+            client.allow_social_signup
+            and any(urlsplit(uri).hostname == "fantra.co.kr" for uri in client.redirect_uris)
+            for client in self.oidc_clients
+        ):
+            raise ValueError("PHONE_SIGNUP_REQUIRED requires FANTRA OIDC social signup")
         legacy_audiences = {client.audience for client in clients} | {self.jwt_audience}
         if any(client.client_id in client_ids | legacy_audiences for client in self.oidc_clients):
             raise ValueError("OIDC client IDs must not overlap legacy client IDs or audiences")

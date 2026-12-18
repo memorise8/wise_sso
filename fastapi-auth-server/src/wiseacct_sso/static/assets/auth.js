@@ -336,11 +336,14 @@ document.querySelector("[data-form='signup']")?.addEventListener("submit", (even
       name: values.name
     });
     const handoff = readSignupHandoff();
-    await submitJson("/auth/email-verification/request", {
+    const verification = await submitJson("/auth/email-verification/request", {
       email: values.email,
       ...(handoff ?? {})
     });
-    setNotice("success", "가입 요청을 받았습니다. 이메일 인증 링크를 확인하세요.");
+    const message = verification?.mailSent === true
+      ? "인증 메일을 보냈습니다. 이메일의 확인 링크를 열어 주세요."
+      : "이 주소로 가입을 계속할 수 있으면 인증 메일을 보냅니다. 이미 가입했다면 로그인해 주세요.";
+    setNotice("success", message);
   });
 });
 

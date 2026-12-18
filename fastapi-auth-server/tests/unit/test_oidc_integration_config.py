@@ -175,6 +175,26 @@ def test_production_phone_requires_sens_secret_and_production_origin(
         settings_with(synthetic_settings, **production, lab_phone_secret="ab" * 32)
     valid = {"phone_sens": sens, "phone_verification_secret": "ab" * 32}
     assert settings_with(synthetic_settings, **production, **valid).phone_sens is not None
+    with pytest.raises(ValidationError, match="requires production SENS"):
+        settings_with(synthetic_settings, **production, phone_signup_required=True)
+    with pytest.raises(ValidationError, match="requires FANTRA OIDC social signup"):
+        settings_with(synthetic_settings, **production, **valid, phone_signup_required=True)
+    fantra_policy = oidc_policy(
+        clientId="fantra",
+        redirectUris=["https://fantra.co.kr/auth/callback"],
+        allowedUserTypes=["CUSTOMER", "EMPLOYEE"],
+        requiredRoles=[{"serviceKey": "fantra", "name": "user"}],
+        groupsServiceKeys=["fantra"],
+        allowSocialSignup=True,
+    )
+    activated_settings = settings_with(
+        synthetic_settings,
+        **(production | {"oidc_clients": [fantra_policy]}),
+        **valid,
+        phone_signup_required=True,
+    )
+    assert activated_settings.phone_signup_required
+    assert activated_settings.oidc_clients[0].required_roles[0].service_key == "fantra"
     with pytest.raises(ValidationError, match="production OIDC origin"):
         settings_with(
             synthetic_settings,

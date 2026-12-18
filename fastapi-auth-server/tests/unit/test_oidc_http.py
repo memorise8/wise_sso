@@ -11,6 +11,11 @@ from pytest import CaptureFixture
 
 from wiseacct_sso.api.middleware import SecurityHeadersMiddleware
 from wiseacct_sso.api.oidc import build_oidc_app
+from wiseacct_sso.application.auth import (
+    EmailVerificationResult,
+    Phase5AuthService,
+    RequestAuditContext,
+)
 from wiseacct_sso.application.oidc import (
     AccountOverview,
     AuthorizationRequest,
@@ -24,6 +29,7 @@ from wiseacct_sso.application.oidc import (
     TokenResponse,
     UserInfo,
 )
+from wiseacct_sso.application.phone_verification import PhoneView
 from wiseacct_sso.domain.oauth import OAuthProvider
 
 PUBLIC_ORIGIN = "https://sso.example.test"
@@ -661,20 +667,20 @@ def test_account_signup_prompt_and_continue_require_same_origin() -> None:
 
 
 def test_lab_phone_route_requires_origin_and_keeps_inbox_out_of_cache() -> None:
-    from wiseacct_sso.application.phone_verification import PhoneView
-
     lab_origin = "https://auth-lab.wiseaccounting.co.kr"
 
     class AccountService(FakeOidcService):
         phone_verification_enabled = True
         mutations = 0
+        phone_notice = False
 
         async def account_social_methods(
             self, token: str | None
         ) -> AccountOverview:
             assert token == "account-session"
             return AccountOverview(
-                "account-csrf", ("naver", "kakao"), False, "고객 <테스트>", "customer@example.test"
+                "account-csrf", ("naver", "kakao"), False, "고객 <테스트>", "customer@example.test",
+                phone_notice=self.phone_notice,
             )
 
         async def account_phone(
@@ -693,7 +699,8 @@ def test_lab_phone_route_requires_origin_and_keeps_inbox_out_of_cache() -> None:
                 assert options["action"] == "send"
                 self.mutations += 1
             return "account-csrf", PhoneView(
-                registered="010-****-0004", verified_at=datetime.fromtimestamp(1_790_000_000, UTC),
+                registered=None if self.phone_notice else "010-****-0004",
+                verified_at=datetime.fromtimestamp(1_790_000_000, UTC),
                 pending="010-****-0003", expires_at=1_800_000_000,
                 resend_at=1_799_999_760, lab_code="654321",
             )
@@ -745,6 +752,22 @@ def test_lab_phone_route_requires_origin_and_keeps_inbox_out_of_cache() -> None:
     assert "요청을 다시 진행해 주세요" in expired.text
     assert service.mutations == 1
 
+    service.phone_notice = True
+    notice = client.get("/oauth2/account")
+    assert 'action="/oauth2/account/phone?notice=1"' in notice.text
+    submitted = client.post(
+        path + "?notice=1", data={**data, "csrf_token": "account-csrf"}, headers=headers
+    )
+    assert submitted.status_code == 303
+    assert submitted.headers["location"] == "/oauth2/account?notice=1#phone-notice"
+    assert "현재 로그인한 계정" not in client.get(submitted.headers["location"]).text
+
+    service.phone_notice = False
+    expired_notice = client.get(submitted.headers["location"])
+    assert expired_notice.status_code == 401
+    assert "로그인 요청이 만료됐습니다" in expired_notice.text
+    assert "현재 로그인한 계정" not in expired_notice.text
+
 
 def test_production_account_opened_directly_has_fantra_return_link() -> None:
     class AccountService(FakeOidcService):
@@ -762,3 +785,91 @@ def test_production_account_opened_directly_has_fantra_return_link() -> None:
     account = client.get("/oauth2/account")
     assert account.status_code == 200
     assert 'href="https://fantra.co.kr/">FANTRA로 돌아가기</a>' in account.text
+
+
+def test_password_signup_phone_form_continues_after_sms() -> None:
+    class PasswordSignup:
+        async def password_signup_phone(
+            self, token: str, context: RequestAuditContext, **values: str
+        ) -> PhoneView | EmailVerificationResult:
+            assert token == "email-proof"
+            if values.get("code"):
+                assert values["code"] == "654321"
+                return EmailVerificationResult("user", None)
+            if values.get("request_id"):
+                assert values.get("number") in {"01012345678", None}
+                return PhoneView(pending="010-****-5678")
+            return PhoneView()
+
+    app = build_oidc_app(
+        service=FakeOidcService(), public_origin="https://auth.wiseaccounting.co.kr",
+        password_signup_service=cast(Phase5AuthService, PasswordSignup()),
+    )
+    origin = "https://auth.wiseaccounting.co.kr"
+    client = TestClient(SecurityHeadersMiddleware(app), base_url=origin)
+    path = "/oauth2/password-signup/phone"
+    page = client.get(path, params={"token": "email-proof"})
+    assert page.status_code == 200
+    assert page.headers["referrer-policy"] == "origin"
+    assert f'action="{path}"' in page.text
+    send = {"token": "email-proof", "action": "send", "value": "01012345678"}
+    assert client.post(path, data=send).status_code == 400
+    issued = client.post(path, data=send, headers={"origin": origin})
+    assert "010-****-5678" in issued.text
+    assert "인증하고 가입 계속하기" in issued.text
+    assert '<details><summary>휴대전화 번호 변경</summary>' in issued.text
+    assert issued.text.index('autocomplete="one-time-code"') < issued.text.index('autocomplete="tel"')
+    resent = client.post(
+        path, data={"token": "email-proof", "action": "resend"}, headers={"origin": origin}
+    )
+    assert resent.status_code == 200
+    assert "010-****-5678" in resent.text
+    verified = client.post(
+        path, data=send | {"action": "verify", "value": "654321"}, headers={"origin": origin}
+    )
+    assert verified.status_code == 200
+    assert "가입 완료" in verified.text
+    assert "https://fantra.co.kr/" in verified.text
+
+
+def test_signup_phone_form_requires_bound_browser_and_returns_oidc_code_after_verification() -> None:
+    class SignupService(FakeOidcService):
+        async def confirm_social_signup(
+            self, **kwargs: object
+        ) -> AuthorizationResult | PhoneView:
+            if kwargs.get("phone_code") is None:
+                return PhoneView(sends_sms=True)
+            assert kwargs["phone_code"] == "654321"
+            return AuthorizationResult("https://client.example.test/callback?code=signup-complete")
+
+        async def social_signup_phone(self, **kwargs: object) -> PhoneView:
+            assert kwargs["number"] == "010-0000-0003"
+            return PhoneView(pending="010-****-0003", sends_sms=True)
+
+    service = SignupService()
+    app = build_oidc_app(service=service, signup_service=service, public_origin=PUBLIC_ORIGIN)
+    client = TestClient(
+        SecurityHeadersMiddleware(app, oidc_form_action_sources=("https://client.example.test",)),
+        base_url=PUBLIC_ORIGIN,
+        follow_redirects=False,
+    )
+    _authorize(client)
+    headers = {"Origin": PUBLIC_ORIGIN}
+    form = {"transaction": TRANSACTION, "csrf_token": "csrf-1", "token": "email-proof"}
+    initial = client.post("/oauth2/social-signup/confirm", data=form, headers=headers)
+    assert initial.status_code == 200 and "가입 휴대전화 인증" in initial.text
+    assert initial.headers["referrer-policy"] == "origin"
+    path = "/oauth2/social-signup/phone"
+    send = {**form, "action": "send", "value": "010-0000-0003"}
+    assert client.post(path, data=send).status_code == 400
+    rejected = client.post(path, data={**send, "csrf_token": "wrong"}, headers=headers)
+    assert rejected.status_code == 400
+    assert 'href="/login">로그인 화면으로 돌아가기' in rejected.text
+    sent = client.post(path, data=send, headers=headers)
+    assert sent.status_code == 200 and sent.headers["referrer-policy"] == "same-origin"
+    assert "랩 수신함" not in sent.text
+    done = client.post(
+        path, data={**form, "action": "verify", "value": "654321"}, headers=headers
+    )
+    assert done.status_code == 303
+    assert done.headers["location"].endswith("?code=signup-complete")

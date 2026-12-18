@@ -761,7 +761,9 @@ class SecurityHeadersMiddleware:
                     if (
                         name == "content-security-policy"
                         and (
-                            scope.get("path") in {"/oauth2/login", "/oauth2/account"}
+                            scope.get("path") in {
+                                "/oauth2/login", "/oauth2/account", "/oauth2/social-signup/phone"
+                            }
                             or (
                                 scope.get("path") == "/oauth2/social-signup/confirm"
                                 and scope.get("method") == "GET"
@@ -781,11 +783,17 @@ class SecurityHeadersMiddleware:
                         "/oauth2/session",
                         "/oauth2/account",
                         "/oauth2/account/phone",
+                        "/oauth2/social-signup/phone",
                         "/oauth2/admin/login",
                         "/oauth2/admin/dashboard",
                         "/oauth2/invitations/accept",
                     }:
                         value = "same-origin"
+                    if (
+                        name == "referrer-policy"
+                        and scope.get("path") == "/oauth2/password-signup/phone"
+                    ):
+                        value = "origin"
                     if (
                         name == "referrer-policy"
                         and headers.get(name) == "origin"

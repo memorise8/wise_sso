@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 import structlog
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -75,6 +76,7 @@ from wiseacct_sso.persistence.admin_user_detail import (
     read_user_sessions,
 )
 from wiseacct_sso.persistence.database import Database, database_only_transaction
+from wiseacct_sso.persistence.models import CustomerPhone
 from wiseacct_sso.persistence.models import UserStatus as PersistenceUserStatus
 from wiseacct_sso.persistence.models import utc_now_ms
 from wiseacct_sso.persistence.oidc import (
@@ -217,6 +219,7 @@ class AccountOverview:
     welcome: bool
     name: str | None = field(repr=False)
     email: str | None = field(repr=False)
+    phone_notice: bool = False
 
 
 class OidcService:
@@ -240,6 +243,7 @@ class OidcService:
         signup_mail: MailService | None = None,
         signup_origin: str | None = None,
         phone_verification: PhoneVerification | None = None,
+        signup_phone_required: bool = False,
         client_rate_limit_window_seconds: int = 60,
         client_rate_limit_max_requests: int = 20,
         access_token_ttl_seconds: int = 300,
@@ -265,6 +269,7 @@ class OidcService:
         self._signup_mail = signup_mail
         self._signup_origin = signup_origin
         self._phone_verification = phone_verification
+        self._signup_phone_required = signup_phone_required
         self._client_rate_limit_window_seconds = client_rate_limit_window_seconds
         self._client_rate_limit_max_requests = client_rate_limit_max_requests
         self._access_token_ttl_seconds = access_token_ttl_seconds
@@ -336,7 +341,7 @@ class OidcService:
                 code_challenge_method="S256" if request.code_challenge is not None else None,
                 browser_binding_hash="",
                 csrf_hash="",
-                expires_at_epoch_ms=self._clock_ms() + 60_000,
+                expires_at_epoch_ms=self._clock_ms() + 300_000,
             )
             try:
                 return await self._complete_authorization(
@@ -345,6 +350,7 @@ class OidcService:
                     context,
                     login_method="sso",
                     existing_session=session,
+                    show_phone_notice=request.prompt != "none",
                 )
             except OidcServiceError as error:
                 if error.error != "login_required":
@@ -835,6 +841,33 @@ class OidcService:
             to=email, verification_url=f"{self._signup_origin}/oauth2/social-signup/confirm?{query}"
         )
 
+    async def social_signup_phone(
+        self,
+        *,
+        transaction_id: str,
+        browser_binding: str,
+        csrf_token: str,
+        token: str,
+        context: OidcRequestContext,
+        request_id: str | None = None,
+        number: str | None = None,
+    ) -> PhoneView:
+        await self._signup_profile(transaction_id, browser_binding, csrf_token)
+        phone = self._phone_verification
+        if not self._signup_phone_required or self._redis is None or phone is None:
+            raise OidcServiceError("invalid_request", "가입 문자 인증을 사용할 수 없습니다.")
+        redis = self._redis()
+        if await OidcSocialEmailProofStore(redis).peek(
+            token, signup_id=transaction_id, browser_binding=browser_binding
+        ) is None:
+            raise OidcServiceError("invalid_request", "이메일 인증 요청이 만료되었습니다.")
+        key = f"signup:{transaction_id}"
+        if request_id is not None:
+            await phone.issue(
+                redis, key, token, context.ip_address or "unknown", request_id, number
+            )
+        return await phone.pending_view(redis, key, token)
+
     async def confirm_social_signup(
         self,
         *,
@@ -843,12 +876,30 @@ class OidcService:
         csrf_token: str,
         token: str,
         context: OidcRequestContext,
-    ) -> AuthorizationResult:
+        phone_code: str | None = None,
+    ) -> AuthorizationResult | PhoneView:
         transaction, profile = await self._signup_profile(
             transaction_id, browser_binding, csrf_token
         )
         if self._redis is None:
             raise OidcServiceError("temporarily_unavailable", "Signup unavailable", status_code=503)
+        phone = self._phone_verification
+        verified_number = None
+        if self._signup_phone_required:
+            view = await self.social_signup_phone(
+                transaction_id=transaction_id,
+                browser_binding=browser_binding,
+                csrf_token=csrf_token,
+                token=token,
+                context=context,
+            )
+            if phone_code is None:
+                return view
+            if phone is None:
+                raise RuntimeError("Signup phone verification is unavailable")
+            verified_number = await phone.consume_verified(
+                self._redis(), f"signup:{transaction_id}", token, phone_code
+            )
         email = await OidcSocialEmailProofStore(self._redis()).consume(
             token,
             signup_id=transaction_id,
@@ -877,6 +928,8 @@ class OidcService:
                     email=email,
                     now=utc_now_ms(),
                 )
+                if enrollment and enrollment[1] and verified_number is not None and phone:
+                    await phone.save_verified(connection, enrollment[0], verified_number)
         except (IntegrityError, SocialSignupConflict):
             raise OidcServiceError("invalid_request", "가입 요청을 다시 시작해 주세요.") from None
         if enrollment is None:
@@ -1092,6 +1145,7 @@ class OidcService:
         provider: str | None = None,
         existing_session: SsoSession | None = None,
         verified_password_hash: str | None = None,
+        show_phone_notice: bool = True,
     ) -> AuthorizationResult:
         account_login = transaction.client_id == ACCOUNT_BROWSER_CLIENT
         client = None if account_login else self._client(transaction.client_id)
@@ -1155,6 +1209,43 @@ class OidcService:
                         await self._password_store.mark_login_success(
                             connection, user_id=user_id, updated_at=utc_now_ms()
                         )
+                    if self._sessions is not None and existing_session is None:
+                        if user is None:
+                            raise RuntimeError("Missing authenticated user")
+                        prepared_session = await self._sessions.create(
+                            user.id, user.session_version, auth_time
+                        )
+                    notice_token = context.session_token if existing_session else prepared_session
+                    if (
+                        show_phone_notice
+                        and notice_token is not None
+                        and self._signup_phone_required
+                        and client is not None
+                        and client.allow_social_signup
+                        and user is not None
+                        and user.user_type == "CUSTOMER"
+                        and self._clock_ms() // 1000 - auth_time < 300
+                        and self._redis is not None
+                    ):
+                        ttl = (transaction.expires_at_epoch_ms - self._clock_ms()) // 1000
+                        if ttl > 0 and await connection.scalar(
+                            select(CustomerPhone.c.verifiedAt).where(
+                                CustomerPhone.c.userId == user_id
+                            )
+                        ) is None:
+                            saved = await self._redis().set_if_absent(
+                                self._account_phone_notice_key(notice_token),
+                                json.dumps([asdict(transaction), login_method, provider]).encode(),
+                                min(ttl, 300),
+                            )
+                            if saved:
+                                if prepared_session is not None and self._sessions is not None:
+                                    await self._sessions.revoke(context.session_token)
+                                return AuthorizationResult(
+                                    "/oauth2/account#phone-notice",
+                                    prepared_session,
+                                    SSO_SESSION_TTL_SECONDS if prepared_session is not None else 0,
+                                )
                     if client is not None:
                         prepared_code = await self._codes.create(
                             OidcAuthorizationCodeCreateInput(
@@ -1168,12 +1259,6 @@ class OidcService:
                                 auth_time=auth_time,
                                 session_version=user.session_version if user is not None else None,
                             )
-                        )
-                    if self._sessions is not None and existing_session is None:
-                        if user is None:
-                            raise RuntimeError("Missing authenticated user")
-                        prepared_session = await self._sessions.create(
-                            user.id, user.session_version, auth_time
                         )
                     await self._create_audit(
                         connection,
@@ -1297,6 +1382,10 @@ class OidcService:
     def _account_welcome_key(token: str) -> bytes:
         return b"wiseacct:oidc:signup-welcome:" + oidc_secret_digest(token).encode()
 
+    @staticmethod
+    def _account_phone_notice_key(token: str) -> bytes:
+        return b"wiseacct:oidc:phone-notice:" + oidc_secret_digest(token).encode()
+
     async def _has_account_welcome(self, token: str | None) -> bool:
         return (
             token is not None
@@ -1315,6 +1404,11 @@ class OidcService:
             welcome=await self._has_account_welcome(token),
             name=user.name,
             email=user.email,
+            phone_notice=(
+                token is not None
+                and self._redis is not None
+                and await self._redis().get_raw(self._account_phone_notice_key(token)) is not None
+            ),
         )
 
     async def continue_social_signup(
@@ -1323,10 +1417,15 @@ class OidcService:
         session = await self._account_session(token, csrf, mutation=True)
         if token is None or self._redis is None:
             raise OidcServiceError("invalid_request", "가입 요청이 만료됐습니다.")
-        raw = await self._redis().consume(self._account_welcome_key(token))
-        if raw is None:
-            raise OidcServiceError("invalid_request", "가입 요청이 만료됐습니다.")
-        values, provider = json.loads(raw)
+        raw = await self._redis().consume(self._account_phone_notice_key(token))
+        if raw is not None:
+            values, login_method, provider = json.loads(raw)
+        else:
+            raw = await self._redis().consume(self._account_welcome_key(token))
+            if raw is None:
+                raise OidcServiceError("invalid_request", "로그인 요청이 만료됐습니다.")
+            values, provider = json.loads(raw)
+            login_method = "oauth"
         values["scopes"] = tuple(values["scopes"])
         transaction = OidcAuthorizationTransaction(**values)
         if (
@@ -1338,9 +1437,10 @@ class OidcService:
             session.user_id,
             transaction,
             context,
-            login_method="oauth",
+            login_method=login_method,
             provider=provider,
             existing_session=session,
+            show_phone_notice=False,
         )
 
     @staticmethod

@@ -445,6 +445,14 @@ class OidcSocialEmailProofStore:
         raise OidcStateCreationError()
 
     async def consume(self, token: str, *, signup_id: str, browser_binding: str) -> str | None:
+        return await self._resolve(token, signup_id, browser_binding, consume=True)
+
+    async def peek(self, token: str, *, signup_id: str, browser_binding: str) -> str | None:
+        return await self._resolve(token, signup_id, browser_binding, consume=False)
+
+    async def _resolve(
+        self, token: str, signup_id: str, browser_binding: str, *, consume: bool
+    ) -> str | None:
         if _TRANSACTION_ID.fullmatch(token) is None:
             return None
         key = self._key(token)
@@ -460,6 +468,8 @@ class OidcSocialEmailProofStore:
             or not hmac.compare_digest(binding_hash, oidc_secret_digest(browser_binding))
         ):
             return None
+        if not consume:
+            return email
         consumed = await self._redis.consume_if_exact(key, raw)
         return email if consumed is not None else None
 
