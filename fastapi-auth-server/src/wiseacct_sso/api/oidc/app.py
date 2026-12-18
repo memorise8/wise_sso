@@ -1054,10 +1054,11 @@ def build_oidc_app(
             return _service_error_response(error, bearer=True)
         payload: dict[str, object] = {
             "sub": result.sub,
-            "email": result.email,
             "email_verified": result.email_verified,
             "groups": list(result.groups),
         }
+        if result.email is not None:
+            payload["email"] = result.email
         if result.name is not None:
             payload["name"] = result.name
         payload.update(account_claims(result.account_type, result.account_expires_at))
