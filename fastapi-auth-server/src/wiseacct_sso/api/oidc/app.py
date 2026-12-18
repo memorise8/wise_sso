@@ -563,6 +563,12 @@ def build_oidc_app(
         except ParseError:
             return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
         except OidcServiceError as error:
+            if error.error == "social_provider_already_linked":
+                login_url = "https://fantra.co.kr/login" if origin == "https://auth.wiseaccounting.co.kr" else "/login"
+                return _account_error_page(
+                    "이미 연결된 로그인 방법", error.description, error.status_code,
+                    reauth_url=login_url, login_label="로그인 화면으로 돌아가기",
+                )
             return _login_error_page(error.description, error.status_code)
         if isinstance(result, PhoneView):
             return _signup_phone_page(transaction, csrf, token, result)
