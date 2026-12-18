@@ -12,6 +12,7 @@ from uuid import uuid4
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from wiseacct_sso.application.phone_verification import PhoneVerification, PhoneView
 from wiseacct_sso.config import RelyingClientPolicy
 from wiseacct_sso.domain.auth import (
     PENDING_PASSWORD_CREDENTIAL_TTL,
@@ -79,6 +80,7 @@ from wiseacct_sso.persistence.database import Database, database_only_transactio
 from wiseacct_sso.persistence.models import UserStatus as PersistenceUserStatus
 from wiseacct_sso.persistence.models import application_uuid, utc_now_ms
 from wiseacct_sso.persistence.stores import (
+    DEFAULT_ROLE,
     AuditEventInsert,
     AuditStore,
     CurrentUserRecord,
@@ -150,11 +152,14 @@ class OAuthCallbackResult:
     redirect_url: str
 
 
+PASSWORD_SIGNUP_PHONE_PATH = "/oauth2/password-signup/phone"
+
+
 @dataclass(frozen=True, slots=True)
 class EmailVerificationResult:
     user_id: str
     redirect_url: str | None
-    status: Literal["verified"] = "verified"
+    status: Literal["verified", "phone_required"] = "verified"
 
 
 class ProviderConfigResolver(Protocol):
@@ -211,6 +216,9 @@ class Phase5AuthService:
         auth_clients: tuple[RelyingClientPolicy, ...] = (),
         provider_config: ProviderConfigResolver | None = None,
         oauth_client: OAuthProviderClient | None = None,
+        signup_phone: PhoneVerification | None = None,
+        signup_origin: str = "",
+        signup_role: DefaultRole = DEFAULT_ROLE,
     ) -> None:
         self._database = database
         self._redis = redis
@@ -226,6 +234,9 @@ class Phase5AuthService:
         self._auth_clients = {client.client_id: client for client in auth_clients}
         self._provider_config = provider_config
         self._oauth_client = oauth_client
+        self._signup_phone = signup_phone
+        self._signup_origin = signup_origin
+        self._signup_role = signup_role
         self._users = UserReadStore()
         self._password_store = PasswordAuthStore()
         self._failed_logins = FailedLoginStore()
@@ -288,6 +299,8 @@ class Phase5AuthService:
         async def mutate(connection: AsyncConnection) -> tuple[str, str | None]:
             existing = await self._users.find_by_email(connection, email=email)
             if existing is not None:
+                if self._signup_phone is not None and existing.email_verified:
+                    raise DomainError(409, "EMAIL_ALREADY_REGISTERED", "! 이미 가입한 이메일입니다")
                 credential = await self._password_store.find_credential_by_email(
                     connection, email=email
                 )
@@ -476,14 +489,21 @@ class Phase5AuthService:
                 connection, email=normalized, now=now
             )
         audit_user_id = None if user is None else user.id
-        if (
-            user is not None
-            and user.email
-            and (
+        recipient = (
+            user.email
+            if user is not None and (
                 user.status is PersistenceUserStatus.PENDING_EMAIL_VERIFICATION
                 or user.has_pending_password_credential
             )
-        ):
+            else None
+        )
+        if self._signup_phone is not None and not recipient:
+            if user is not None and user.status is PersistenceUserStatus.ACTIVE:
+                raise DomainError(409, "EMAIL_ALREADY_REGISTERED", "! 이미 가입한 이메일입니다")
+            raise DomainError(
+                400, "SIGNUP_EMAIL_UNAVAILABLE", "인증 메일을 보낼 수 없습니다. 가입을 다시 시작해 주세요."
+            )
+        if recipient and user is not None:
             issued = issue_verification_token(now)
 
             async def create(connection: AsyncConnection) -> None:
@@ -501,7 +521,7 @@ class Phase5AuthService:
 
             await self._database().transaction(database_only_transaction(create))
             await self._mailer().send_email_verification(
-                to=user.email,
+                to=recipient,
                 verification_url=_url_with_token(self._verification_url_base, issued.value),
             )
         await self._write_audit(
@@ -510,17 +530,54 @@ class Phase5AuthService:
             user_id=audit_user_id,
             context=context,
         )
-        return VerificationAccepted()
+        return VerificationAccepted(mail_sent=self._signup_phone is not None and bool(recipient))
+
+    async def password_signup_phone(
+        self,
+        token: str,
+        context: RequestAuditContext,
+        *,
+        number: str | None = None,
+        request_id: str | None = None,
+        code: str | None = None,
+    ) -> PhoneView | EmailVerificationResult:
+        phone = self._signup_phone
+        if phone is None:
+            raise InvalidVerificationTokenError
+        async with self._database().connection() as connection:
+            record = await self._verification.find_token(connection, token_hash=sha256_token(token))
+            if (
+                record is None or record.used_at is not None or record.expires_at <= utc_now_ms()
+                or not await self._verification.is_pending_signup(connection, user_id=record.user_id)
+            ):
+                raise InvalidVerificationTokenError
+        redis = self._redis()
+        subject = f"password-signup:{record.user_id}"
+        if request_id is not None:
+            await phone.issue(
+                redis, subject, token, context.ip_address or "unknown", request_id, number
+            )
+        if code is not None:
+            verified_number = await phone.consume_verified(redis, subject, token, code)
+            return await self._confirm_email_verification(
+                token, context, verified_number=verified_number
+            )
+        return await phone.pending_view(redis, subject, token)
 
     async def confirm_email_verification(
         self, token: str, context: RequestAuditContext
+    ) -> EmailVerificationResult:
+        return await self._confirm_email_verification(token, context)
+
+    async def _confirm_email_verification(
+        self, token: str, context: RequestAuditContext, *, verified_number: str | None = None
     ) -> EmailVerificationResult:
         now = utc_now_ms()
         try:
 
             async def confirm(
                 connection: AsyncConnection,
-            ) -> tuple[VerificationTokenRecord, str | None]:
+            ) -> tuple[VerificationTokenRecord, str | None, bool]:
                 record = await self._verification.find_token(
                     connection, token_hash=sha256_token(token)
                 )
@@ -549,17 +606,37 @@ class Phase5AuthService:
                     or domain_record.expires_at <= now
                 ):
                     raise InvalidVerificationTokenError
+                phone = self._signup_phone
+                if phone is not None:
+                    pending = await self._verification.is_pending_signup(
+                        connection, user_id=domain_record.user_id, lock=True
+                    )
+                    if pending and verified_number is None:
+                        return domain_record, None, True
+                    if not pending and verified_number is not None:
+                        raise InvalidVerificationTokenError
                 activated = await self._verification.confirm(
                     connection,
                     token_id=domain_record.token_id,
                     user_id=domain_record.user_id,
                     used_at=now,
+                    **({"default_role": self._signup_role} if verified_number is not None else {}),
                 )
-                return domain_record, activated
+                if activated is not None and phone is not None and verified_number is not None:
+                    await phone.save_verified(connection, activated, verified_number)
+                return domain_record, activated, False
 
-            domain_record, activated = await self._database().transaction(
+            domain_record, activated, phone_required = await self._database().transaction(
                 database_only_transaction(confirm)
             )
+            if phone_required:
+                return EmailVerificationResult(
+                    user_id=domain_record.user_id,
+                    redirect_url=_url_with_token(
+                        self._signup_origin + PASSWORD_SIGNUP_PHONE_PATH, token
+                    ),
+                    status="phone_required",
+                )
             result = confirm_verification_record(
                 domain_record, now=now, activated_user_id=activated
             )
@@ -808,6 +885,11 @@ class Phase5AuthService:
                 provider=profile.provider,
                 provider_user_id=profile.provider_user_id,
             )
+            if existing is None and self._signup_phone is not None:
+                raise DomainError(
+                    400, "SOCIAL_SIGNUP_REQUIRES_OIDC",
+                    "소셜 계정으로 가입하려면 FANTRA에서 로그인을 시작해 주세요.",
+                )
             user = existing
             if user is None:
                 user = await self._oauth_identities.resolve_or_create(

@@ -81,6 +81,11 @@ The environment must satisfy the production validation in
   `*_CLIENT_SECRET` values. `GOOGLE_REDIRECT_URI`, `NAVER_REDIRECT_URI`, and
   `KAKAO_REDIRECT_URI` must remain the existing public callback URLs registered
   with each provider; do not substitute loopback, port `4002`, or a new path.
+- Set `KAKAO_REQUEST_ACCOUNT_EMAIL=true` in the private production environment
+  when the Kakao app is configured to request the Kakao Account email consent
+  item. Keep the key in the deployment validator template. Wise SSO uses the
+  supplied address to prefill the signup email field and still sends its own
+  verification email after the customer confirms the address.
 - `MAIL_PROVIDER` is a real `smtp` or `resend` provider, with its required
   credentials and approved `MAIL_FROM`/`MAIL_REPLY_TO`. Production validation
   rejects the development mail capture provider.

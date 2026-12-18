@@ -18,6 +18,7 @@ from wiseacct_sso.persistence.models import (
 
 EXPECTED_TABLES = {
     "AuditLog",
+    "CustomerPhone",
     "EmailVerificationToken",
     "PasswordCredential",
     "PasswordResetToken",
@@ -30,6 +31,7 @@ EXPECTED_TABLES = {
     "UserRole",
 }
 EXPECTED_COLUMNS = {
+    "CustomerPhone": ("userId", "encryptedNumber", "verifiedAt"),
     "User": (
         "id",
         "ssoSessionVersion",
@@ -162,6 +164,7 @@ def test_exact_named_constraints_indexes_and_cascades() -> None:
     catalog = metadata_catalog(metadata)
     names = {(entry.category, entry.name) for entry in catalog}
     assert ("primary_key", "User_pkey") in names
+    assert ("primary_key", "CustomerPhone_pkey") in names
     assert ("index", "User_email_key") in names
     assert ("index", "SocialAccount_provider_providerUserId_key") in names
     assert ("index", "AuditLog_createdAt_idx") in names
@@ -171,6 +174,8 @@ def test_exact_named_constraints_indexes_and_cascades() -> None:
 
     audit_target = next(entry for entry in catalog if entry.name == "AuditLog_targetUserId_fkey")
     assert "ondelete=SET NULL;onupdate=CASCADE" in audit_target.definition
+    phone = next(entry for entry in catalog if entry.name == "CustomerPhone_userId_fkey")
+    assert "ondelete=CASCADE;onupdate=CASCADE" in phone.definition
     user_role = next(entry for entry in catalog if entry.name == "UserRole_roleId_fkey")
     assert "ondelete=CASCADE;onupdate=CASCADE" in user_role.definition
 

@@ -20,6 +20,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from wiseacct_sso.domain.fantra_roles import FANTRA_DEFAULT_ROLE_NAMES, is_fantra_service
+from wiseacct_sso.infrastructure.sens_sms import SensSmsSettings
 from wiseacct_sso.oidc_config import OidcClientPolicy, OidcClientRegistry, ServiceClientPolicy
 
 NonEmptyString = Annotated[str, StringConstraints(min_length=1)]
@@ -490,6 +491,21 @@ class Settings(BaseSettings):
     auth_clients: tuple[RelyingClientPolicy, ...] = Field(
         min_length=1, validation_alias="AUTH_CLIENTS_JSON"
     )
+    lab_phone_secret: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$",
+        validation_alias="LAB_PHONE_SECRET", repr=False,
+    )
+    lab_phone_sens: SensSmsSettings | None = Field(
+        default=None, validation_alias="LAB_PHONE_SENS_JSON", repr=False
+    )
+    phone_verification_secret: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$",
+        validation_alias="PHONE_VERIFICATION_SECRET", repr=False,
+    )
+    phone_signup_required: bool = Field(default=False, validation_alias="PHONE_SIGNUP_REQUIRED")
+    phone_sens: SensSmsSettings | None = Field(
+        default=None, validation_alias="PHONE_SENS_JSON", repr=False
+    )
     oidc_enabled: bool = Field(default=False, validation_alias="OIDC_ENABLED")
     oidc_clients: tuple[OidcClientPolicy, ...] = Field(
         default=(), validation_alias="OIDC_CLIENTS_JSON", repr=False
@@ -650,6 +666,28 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_cross_field_contract(self) -> Self:
+        if self.lab_phone_sens is not None and self.lab_phone_secret is None:
+            raise ValueError("LAB_PHONE_SENS_JSON requires LAB_PHONE_SECRET")
+        if self.lab_phone_secret is not None and (
+            self.node_env == "production"
+            or not self.oidc_enabled
+            or self.oidc_public_origin not in {
+                "https://localhost:4444", "https://auth-lab.wiseaccounting.co.kr"
+            }
+        ):
+            raise ValueError("Lab phone verification requires the Wise Lab OIDC origin")
+        if self.phone_signup_required and (
+            self.phone_sens is None or self.phone_verification_secret is None
+        ):
+            raise ValueError("PHONE_SIGNUP_REQUIRED requires production SENS settings")
+        if (self.phone_verification_secret is None) != (self.phone_sens is None):
+            raise ValueError("Configure PHONE_VERIFICATION_SECRET and PHONE_SENS_JSON together")
+        if self.phone_sens is not None and (
+            self.node_env != "production"
+            or not self.oidc_enabled
+            or self.oidc_public_origin != "https://auth.wiseaccounting.co.kr"
+        ):
+            raise ValueError("Production phone verification requires the production OIDC origin")
         _absolute_http_url(self.jwt_issuer, "JWT_ISSUER")
         _absolute_http_url(self.frontend_redirect_url, "FRONTEND_REDIRECT_URL")
         _absolute_http_url(self.google_redirect_uri, "GOOGLE_REDIRECT_URI")
@@ -696,6 +734,12 @@ class Settings(BaseSettings):
             client_ids.add(client.client_id)
 
         OidcClientRegistry(self.oidc_clients)
+        if self.phone_signup_required and not any(
+            client.allow_social_signup
+            and "https://fantra.co.kr/auth/callback" in client.redirect_uris
+            for client in self.oidc_clients
+        ):
+            raise ValueError("PHONE_SIGNUP_REQUIRED requires FANTRA OIDC social signup")
         legacy_audiences = {client.audience for client in clients} | {self.jwt_audience}
         if any(client.client_id in client_ids | legacy_audiences for client in self.oidc_clients):
             raise ValueError("OIDC client IDs must not overlap legacy client IDs or audiences")

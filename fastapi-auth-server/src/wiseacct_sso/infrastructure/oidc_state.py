@@ -54,6 +54,7 @@ class OidcAuthorizationTransactionCreateInput:
     browser_binding: str
     csrf_token: str
     admin_browser: bool = False
+    browser_signup: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +70,7 @@ class OidcAuthorizationTransaction:
     csrf_hash: str
     expires_at_epoch_ms: int
     admin_browser: bool = False
+    browser_signup: bool = False
 
     def csrf_matches(self, csrf_token: str) -> bool:
         return hmac.compare_digest(self.csrf_hash, oidc_secret_digest(csrf_token))
@@ -210,7 +212,7 @@ def _transaction_record(raw: bytes) -> OidcAuthorizationTransaction | None:
     if (
         record is None
         or set(record) != required
-        or record["purpose"] not in ("oidc-transaction", "admin-browser-login")
+        or record["purpose"] not in ("oidc-transaction", "admin-browser-login", "browser-signup")
     ):
         return None
     client_id = _nonempty(record["clientId"])
@@ -246,6 +248,7 @@ def _transaction_record(raw: bytes) -> OidcAuthorizationTransaction | None:
         csrf_hash=csrf_hash,
         expires_at_epoch_ms=expires,
         admin_browser=record["purpose"] == "admin-browser-login",
+        browser_signup=record["purpose"] == "browser-signup",
     )
 
 
@@ -350,9 +353,14 @@ class OidcAuthorizationTransactionStore:
 
     async def create(self, input: OidcAuthorizationTransactionCreateInput) -> str:
         expires = self._now_epoch_ms() + OIDC_TRANSACTION_TTL_SECONDS * 1000
+        purpose = "oidc-transaction"
+        if input.admin_browser:
+            purpose = "admin-browser-login"
+        elif input.browser_signup:
+            purpose = "browser-signup"
         raw = _serialize(
             {
-                "purpose": "admin-browser-login" if input.admin_browser else "oidc-transaction",
+                "purpose": purpose,
                 "clientId": input.client_id,
                 "redirectUri": input.redirect_uri,
                 "scopes": list(input.scopes),
@@ -445,6 +453,14 @@ class OidcSocialEmailProofStore:
         raise OidcStateCreationError()
 
     async def consume(self, token: str, *, signup_id: str, browser_binding: str) -> str | None:
+        return await self._resolve(token, signup_id, browser_binding, consume=True)
+
+    async def peek(self, token: str, *, signup_id: str, browser_binding: str) -> str | None:
+        return await self._resolve(token, signup_id, browser_binding, consume=False)
+
+    async def _resolve(
+        self, token: str, signup_id: str, browser_binding: str, *, consume: bool
+    ) -> str | None:
         if _TRANSACTION_ID.fullmatch(token) is None:
             return None
         key = self._key(token)
@@ -460,6 +476,8 @@ class OidcSocialEmailProofStore:
             or not hmac.compare_digest(binding_hash, oidc_secret_digest(browser_binding))
         ):
             return None
+        if not consume:
+            return email
         consumed = await self._redis.consume_if_exact(key, raw)
         return email if consumed is not None else None
 

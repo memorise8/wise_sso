@@ -18,11 +18,15 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from wiseacct_sso.api.dependencies import Phase6Services
 from wiseacct_sso.api.middleware import SecurityHeadersMiddleware
 from wiseacct_sso.api.oidc import build_oidc_app
-from wiseacct_sso.application.oidc import OidcService
+from wiseacct_sso.application.oidc import FANTRA_CALLBACK, OidcRequestContext, OidcService
 from wiseacct_sso.config import Settings
 from wiseacct_sso.domain.admin import AdminUserListInput, AdminUserPage, AdminUserProfile
 from wiseacct_sso.domain.users import UserStatus as DomainUserStatus
-from wiseacct_sso.infrastructure.auth_state import sha256_base64url
+from wiseacct_sso.infrastructure.auth_state import (
+    AuthHandoffConsumeInput,
+    AuthHandoffStore,
+    sha256_base64url,
+)
 from wiseacct_sso.infrastructure.oidc_state import (
     OidcAuthorizationCodeStore,
     OidcAuthorizationTransactionStore,
@@ -33,6 +37,7 @@ from wiseacct_sso.infrastructure.oidc_tokens import (
     OidcIdTokenIdentity,
     OidcIdTokenSigner,
 )
+from wiseacct_sso.infrastructure.redis import RedisStateStore
 from wiseacct_sso.infrastructure.security import DUMMY_PASSWORD_HASH, AsyncPasswordHasher
 from wiseacct_sso.infrastructure.sso_sessions import (
     SSO_COOKIE_NAME,
@@ -77,6 +82,11 @@ class Redis:
             raise RuntimeError("Redis unavailable")
         return self.values.get(key)
 
+    async def increment_with_ttl(self, key: str, ttl_seconds: int) -> int:
+        count = int(self.values.get(key, b"0")) + 1
+        self.values[key] = str(count).encode()
+        return count
+
     async def consume(self, key: str | bytes) -> bytes | None:
         return self.values.pop(key, None)
 
@@ -116,6 +126,9 @@ class Identities:
             user_type="EMPLOYEE",
         )
         self.lookups = 0
+
+    async def social_providers(self, connection: AsyncConnection, user_id: str) -> tuple[()]:
+        return ()
 
     async def lock_user(self, connection: AsyncConnection, *, user_id: str) -> OidcUserRecord:
         self.lookups += 1
@@ -288,6 +301,7 @@ class Rig:
                 build_oidc_app(
                     service=self.service,
                     public_origin=ORIGIN,
+                    account_service=self.service,
                     portal_service=self.service if portal else None,
                     admin_services=cast(Phase6Services, self.portal) if portal else None,
                 )
@@ -342,6 +356,55 @@ class Rig:
             },
         )
         return response
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_lab_phone_notice_precedes_service_callback(verified: bool) -> None:
+    class PhoneDatabase(Db):
+        @asynccontextmanager
+        async def begin(self) -> AsyncIterator[AsyncConnection]:
+            yield cast(AsyncConnection, self)
+
+        async def scalar(self, statement: object) -> object | None:
+            return object() if verified else None
+
+    rig = Rig()
+    client_policy = rig.service._clients.get("customer")
+    assert client_policy is not None
+    rig.service._clients = OidcClientRegistry(
+        (client_policy.model_copy(update={"allow_social_signup": True}),)
+    )
+    rig.service._signup_phone_required = True
+    rig.service._redis = lambda: cast(RedisStateStore, rig.redis)
+    rig.service._database = lambda: cast(Database, PhoneDatabase())
+    rig.identities.user = replace(rig.identities.user, user_type="CUSTOMER")
+
+    response = rig.login()
+    assert response.status_code == 303
+    if not verified:
+        assert response.headers["location"] == "/oauth2/account#phone-notice"
+        page = rig.client.get(response.headers["location"])
+        assert "<h1>휴대전화 인증</h1>" in page.text
+        assert "나중에 하기" in page.text
+        assert "현재 로그인한 계정" not in page.text
+        assert "로그인 방법 관리" not in page.text
+        assert "employee@example.test" not in page.text
+        csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
+        assert csrf is not None
+        response = rig.client.post(
+            "/oauth2/account/continue",
+            headers={"origin": ORIGIN},
+            data={"csrf_token": csrf[1]},
+        )
+        assert response.status_code == 303
+        assert rig.client.post(
+            "/oauth2/account/continue",
+            headers={"origin": ORIGIN},
+            data={"csrf_token": csrf[1]},
+        ).status_code == 400
+
+    assert response.headers["location"].startswith("https://customer.example.test/callback?")
+    assert rig.exchange(response).status_code == 200
 
 
 def test_interactive_cookie_is_secure_opaque_and_sso_does_not_reprompt() -> None:
@@ -1451,3 +1514,43 @@ def test_admin_and_viewer_roles_together_keep_admin_access() -> None:
     assert response.status_code == 200
     assert '<meta name="admin-access" content="admin">' in response.text
     assert 'data-nav="external"' in response.text
+
+
+@pytest.mark.anyio
+async def test_fantra_browser_signup_returns_one_use_legacy_pkce_handoff() -> None:
+    rig = Rig()
+    client = rig.service._clients.get("customer")
+    assert client is not None
+    rig.service._clients = OidcClientRegistry((client.model_copy(update={
+        "allow_social_signup": True,
+        "redirect_uris": (FANTRA_CALLBACK,),
+    }),))
+    rig.service._signup_phone_required = True
+    rig.service._redis = lambda: cast(RedisStateStore, rig.redis)
+    rig.identities.user = replace(rig.identities.user, user_type="CUSTOMER")
+
+    started = await rig.service.browser_signup_start(
+        state="fantra-state", code_challenge=sha256_base64url(VERIFIER)
+    )
+    transaction = await rig.service._transactions.consume(
+        started.transaction_id, browser_binding=started.browser_binding
+    )
+    assert transaction is not None and transaction.browser_signup
+    result = await rig.service._complete_authorization(
+        rig.identities.user.id, transaction, OidcRequestContext(None, None),
+        login_method="oauth", provider="naver", show_phone_notice=False,
+    )
+    assert result.session_token
+    assert result.redirect_url.startswith(FANTRA_CALLBACK + "?")
+    params = parse_qs(urlsplit(result.redirect_url).query)
+    assert params["state"] == ["fantra-state"]
+
+    store = AuthHandoffStore(rig.redis)
+    code = params["code"][0]
+    assert await store.consume(
+        AuthHandoffConsumeInput("temis", FANTRA_CALLBACK, code, "x" * 43)
+    ) is None
+    handoff = AuthHandoffConsumeInput("temis", FANTRA_CALLBACK, code, VERIFIER)
+    consumed = await store.consume(handoff)
+    assert consumed is not None and consumed.user_id == rig.identities.user.id
+    assert await store.consume(handoff) is None

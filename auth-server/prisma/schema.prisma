@@ -36,6 +36,7 @@ model User {
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 
+  customerPhone           CustomerPhone?
   socialAccounts          SocialAccount[]
   passwordCredential      PasswordCredential?
   pendingPasswordCredential PendingPasswordCredential?
@@ -49,6 +50,13 @@ model User {
 
   @@index([userType])
   @@index([accountExpiresAt])
+}
+
+model CustomerPhone {
+  userId          String   @id
+  encryptedNumber String
+  verifiedAt      DateTime
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
 }
 
 model PasswordCredential {

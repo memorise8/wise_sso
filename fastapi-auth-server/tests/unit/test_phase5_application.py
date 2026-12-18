@@ -9,12 +9,14 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from wiseacct_sso.application.phone_verification import PhoneVerification
 from wiseacct_sso.application.auth import (
     AuthHandoffExchangeInput,
     LoginInput,
     OAuthStartInput,
     Phase4AuthService,
     Phase5AuthService,
+    RegisterInput,
     RequestAuditContext,
     TokenPair,
     _redirect_with_code,
@@ -42,7 +44,10 @@ from wiseacct_sso.infrastructure.security import AsyncPasswordHasher, JwtTokenCo
 from wiseacct_sso.persistence.database import Database, DatabaseOnlyTransaction
 from wiseacct_sso.persistence.models import UserStatus, utc_now_ms
 from wiseacct_sso.persistence.stores import (
+    DefaultRole,
+    CurrentUserRecord,
     EmailVerificationStore,
+    VerificationEligibleUser,
     EmailVerificationTokenRecord,
     OAuthIdentityStore,
     OAuthUserRecord,
@@ -332,6 +337,60 @@ async def test_password_reset_consumption_commits_before_invalid_result_conversi
         "commit",
         "audit:INVALID_RESET_TOKEN",
     ]
+
+
+@pytest.mark.anyio
+async def test_lab_password_signup_defers_activation_until_phone_verified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    auth = service(events, database=CommitBoundaryDatabase(events))
+    auth._signup_origin = "https://auth-lab.wiseaccounting.co.kr"
+    auth._signup_role = DefaultRole("lab-customer", "user")
+
+    async def find_token(*args: object, **kw: object) -> EmailVerificationTokenRecord:
+        return EmailVerificationTokenRecord(
+            "verification-1", "user-1", utc_now_ms() + timedelta(hours=1), None, None
+        )
+
+    async def pending(*args: object, **kw: object) -> bool:
+        assert kw["lock"] is True
+        return True
+
+    async def activate(*args: object, **kw: object) -> str:
+        assert kw["default_role"] == DefaultRole("lab-customer", "user")
+        events.append("activate")
+        return "activation-subject"
+
+    async def save(*args: object) -> None:
+        assert args[-2:] == ("activation-subject", "01012345678")
+        events.append("save")
+
+    async def audit(**kw: object) -> None:
+        events.append("audit")
+
+    class Phone:
+        save_verified = staticmethod(save)
+
+    auth._signup_phone = cast(PhoneVerification, Phone())
+    monkeypatch.setattr(EmailVerificationStore, "find_token", find_token)
+    monkeypatch.setattr(EmailVerificationStore, "is_pending_signup", pending)
+    monkeypatch.setattr(EmailVerificationStore, "confirm", activate)
+    monkeypatch.setattr(auth, "_write_audit", audit)
+
+    result = await auth.confirm_email_verification("token", CONTEXT)
+    assert result.status == "phone_required"
+    assert result.redirect_url == (
+        "https://auth-lab.wiseaccounting.co.kr/oauth2/password-signup/phone?token=token"
+    )
+    assert events == ["begin", "commit"]
+
+    events.clear()
+    result = await auth._confirm_email_verification(
+        "token", CONTEXT, verified_number="01012345678"
+    )
+    assert result.status == "verified"
+    assert events == ["begin", "activate", "save", "commit", "audit"]
 
 
 @pytest.mark.anyio
@@ -796,7 +855,7 @@ async def test_stored_verification_handoff_survives_current_policy_removal(
     )
     auth = service(
         [],
-        database=ResultDatabase((record, "user-1")),
+        database=ResultDatabase((record, "user-1", False)),
         auth_clients=(),
     )
 
@@ -871,3 +930,29 @@ async def test_oauth_provider_error_audits_before_generic_error(
 
     assert raised.value.code == "OAUTH_PROVIDER_ERROR"
     assert events == ["audit:google:OAUTH_PROVIDER_ERROR:failure"]
+
+
+
+@pytest.mark.anyio
+async def test_lab_registration_rejects_existing_verified_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Passwords:
+        async def hash_password(self, password: str) -> str:
+            return "test-hash"
+
+    auth = service([], passwords=Passwords())
+    auth._signup_phone = cast(PhoneVerification, object())
+
+    async def find_existing(*args: object, **kwargs: object) -> CurrentUserRecord:
+        return CurrentUserRecord(
+            "existing", "existing@example.test", True, "Existing", UserStatus.ACTIVE, ()
+        )
+
+    monkeypatch.setattr(auth._users, "find_by_email", find_existing)
+    with pytest.raises(DomainError, match="이미 가입한 이메일입니다") as error:
+        await auth.register(
+            RegisterInput(email="existing@example.test", password="Strong-password99", name="Test"),
+            CONTEXT,
+        )
+    assert error.value.status_code == 409
