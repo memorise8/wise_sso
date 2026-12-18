@@ -279,6 +279,19 @@ const startOAuthLogin = async (provider) => {
 };
 
 rememberHandoff();
+for (const link of document.querySelectorAll("a[href^='/oauth2/signup/']")) {
+  const handoff = parseHandoffFromUrl();
+  if (handoff?.clientId === "temis" && handoff.state &&
+      handoff.redirectUri === "https://fantra.co.kr/auth/callback") {
+    const destination = new URL(link.href);
+    destination.searchParams.set("client_id", handoff.clientId);
+    destination.searchParams.set("redirect_uri", handoff.redirectUri);
+    destination.searchParams.set("state", handoff.state);
+    destination.searchParams.set("code_challenge", handoff.codeChallenge);
+    destination.searchParams.set("code_challenge_method", handoff.codeChallengeMethod);
+    link.href = destination.toString();
+  }
+}
 const socialClientId = readSignupHandoff()?.clientId ?? relyingClient.clientId;
 for (const link of document.querySelectorAll(
   "a[href='/auth/google'], a[href='/auth/naver'], a[href='/auth/kakao']"

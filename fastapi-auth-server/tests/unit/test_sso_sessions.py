@@ -18,11 +18,15 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from wiseacct_sso.api.dependencies import Phase6Services
 from wiseacct_sso.api.middleware import SecurityHeadersMiddleware
 from wiseacct_sso.api.oidc import build_oidc_app
-from wiseacct_sso.application.oidc import OidcService
+from wiseacct_sso.application.oidc import FANTRA_CALLBACK, OidcRequestContext, OidcService
 from wiseacct_sso.config import Settings
 from wiseacct_sso.domain.admin import AdminUserListInput, AdminUserPage, AdminUserProfile
 from wiseacct_sso.domain.users import UserStatus as DomainUserStatus
-from wiseacct_sso.infrastructure.auth_state import sha256_base64url
+from wiseacct_sso.infrastructure.auth_state import (
+    AuthHandoffConsumeInput,
+    AuthHandoffStore,
+    sha256_base64url,
+)
 from wiseacct_sso.infrastructure.oidc_state import (
     OidcAuthorizationCodeStore,
     OidcAuthorizationTransactionStore,
@@ -1510,3 +1514,43 @@ def test_admin_and_viewer_roles_together_keep_admin_access() -> None:
     assert response.status_code == 200
     assert '<meta name="admin-access" content="admin">' in response.text
     assert 'data-nav="external"' in response.text
+
+
+@pytest.mark.anyio
+async def test_fantra_browser_signup_returns_one_use_legacy_pkce_handoff() -> None:
+    rig = Rig()
+    client = rig.service._clients.get("customer")
+    assert client is not None
+    rig.service._clients = OidcClientRegistry((client.model_copy(update={
+        "allow_social_signup": True,
+        "redirect_uris": (FANTRA_CALLBACK,),
+    }),))
+    rig.service._signup_phone_required = True
+    rig.service._redis = lambda: cast(RedisStateStore, rig.redis)
+    rig.identities.user = replace(rig.identities.user, user_type="CUSTOMER")
+
+    started = await rig.service.browser_signup_start(
+        state="fantra-state", code_challenge=sha256_base64url(VERIFIER)
+    )
+    transaction = await rig.service._transactions.consume(
+        started.transaction_id, browser_binding=started.browser_binding
+    )
+    assert transaction is not None and transaction.browser_signup
+    result = await rig.service._complete_authorization(
+        rig.identities.user.id, transaction, OidcRequestContext(None, None),
+        login_method="oauth", provider="naver", show_phone_notice=False,
+    )
+    assert result.session_token
+    assert result.redirect_url.startswith(FANTRA_CALLBACK + "?")
+    params = parse_qs(urlsplit(result.redirect_url).query)
+    assert params["state"] == ["fantra-state"]
+
+    store = AuthHandoffStore(rig.redis)
+    code = params["code"][0]
+    assert await store.consume(
+        AuthHandoffConsumeInput("temis", FANTRA_CALLBACK, code, "x" * 43)
+    ) is None
+    handoff = AuthHandoffConsumeInput("temis", FANTRA_CALLBACK, code, VERIFIER)
+    consumed = await store.consume(handoff)
+    assert consumed is not None and consumed.user_id == rig.identities.user.id
+    assert await store.consume(handoff) is None

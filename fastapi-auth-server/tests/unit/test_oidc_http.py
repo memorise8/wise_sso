@@ -873,3 +873,38 @@ def test_signup_phone_form_requires_bound_browser_and_returns_oidc_code_after_ve
     )
     assert done.status_code == 303
     assert done.headers["location"].endswith("?code=signup-complete")
+
+
+def test_production_signup_starts_selected_provider_and_keeps_fantra_handoff() -> None:
+    class BrowserSignup(FakeOidcService):
+        async def browser_signup_start(
+            self, *, state: str | None = None, code_challenge: str | None = None
+        ) -> AuthorizationStart:
+            assert state == "fantra-state"
+            assert code_challenge == "A" * 43
+            return AuthorizationStart(TRANSACTION, "csrf-1", "binding-1")
+
+    service = BrowserSignup()
+    app = build_oidc_app(
+        service=service,
+        public_origin=PUBLIC_ORIGIN,
+        providers=("naver", "kakao"),
+        account_service=cast(OidcService, service),
+    )
+    client = TestClient(app, base_url=PUBLIC_ORIGIN, follow_redirects=False)
+    query = {
+        "client_id": "temis",
+        "redirect_uri": "https://fantra.co.kr/auth/callback",
+        "state": "fantra-state",
+        "code_challenge": "A" * 43,
+        "code_challenge_method": "S256",
+    }
+    for provider in ("naver", "kakao"):
+        response = client.get(f"/oauth2/signup/{provider}", params=query)
+        assert response.status_code == 303
+        assert response.headers["location"].endswith(f"/{provider}/start?transaction={TRANSACTION}")
+        assert "set-cookie" in response.headers
+    assert client.get("/oauth2/signup/google", params=query).status_code == 400
+    assert client.get(
+        "/oauth2/signup/naver", params=query | {"redirect_uri": "https://elsewhere.example.test/"}
+    ).status_code == 400

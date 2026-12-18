@@ -32,6 +32,7 @@ from wiseacct_sso.domain.oidc import (
     verify_pkce,
 )
 from wiseacct_sso.domain.users import Role
+from wiseacct_sso.infrastructure.auth_state import AuthHandoffCreateInput, AuthHandoffStore
 from wiseacct_sso.infrastructure.mail import MailService
 from wiseacct_sso.infrastructure.oauth_providers import (
     OAuthProviderClient,
@@ -176,6 +177,8 @@ class UserInfo:
 
 
 ADMIN_AUTH_MAX_AGE_SECONDS = 15 * 60
+FANTRA_HOME = "https://fantra.co.kr/"
+FANTRA_CALLBACK = "https://fantra.co.kr/auth/callback"
 ACCOUNT_BROWSER_CLIENT = "wise-sso-account"
 ACCOUNT_BROWSER_DESTINATION = "/oauth2/account"
 ADMIN_BROWSER_CLIENT = "wise-sso-admin"
@@ -475,6 +478,40 @@ class OidcService:
         if credential is None:
             raise RuntimeError("successful OIDC authentication lost its credential")
         return credential
+
+    async def browser_signup_start(
+        self, *, state: str | None = None, code_challenge: str | None = None
+    ) -> AuthorizationStart:
+        client = next(
+            (client for client in self._clients.clients
+             if client.allow_social_signup and FANTRA_CALLBACK in client.redirect_uris),
+            None,
+        )
+        if not self._signup_phone_required or client is None:
+            raise OidcServiceError("invalid_request", "소셜 가입을 사용할 수 없습니다.", status_code=404)
+        try:
+            validate_pkce_request(
+                code_challenge, "S256" if code_challenge is not None else None,
+                required=state is not None,
+            )
+        except ValueError as error:
+            raise OidcServiceError("invalid_request", "가입 요청을 확인할 수 없습니다.") from error
+        csrf, binding = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        transaction = await self._transactions.create(
+            OidcAuthorizationTransactionCreateInput(
+                client_id=client.client_id,
+                redirect_uri=FANTRA_CALLBACK if code_challenge is not None else FANTRA_HOME,
+                scopes=("openid",),
+                state=state,
+                nonce=None,
+                code_challenge=code_challenge,
+                code_challenge_method="S256" if code_challenge is not None else None,
+                browser_binding=binding,
+                csrf_token=csrf,
+                browser_signup=True,
+            )
+        )
+        return AuthorizationStart(transaction, csrf, binding)
 
     async def account_login_start(self) -> AuthorizationStart:
         csrf, binding = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -1151,6 +1188,7 @@ class OidcService:
         client = None if account_login else self._client(transaction.client_id)
         prepared_code: str | None = None
         prepared_session: str | None = None
+        browser_redirect: str | None = None
         auth_time = (
             existing_session.auth_time if existing_session is not None else self._clock_ms() // 1000
         )
@@ -1246,7 +1284,7 @@ class OidcService:
                                     prepared_session,
                                     SSO_SESSION_TTL_SECONDS if prepared_session is not None else 0,
                                 )
-                    if client is not None:
+                    if client is not None and not transaction.browser_signup:
                         prepared_code = await self._codes.create(
                             OidcAuthorizationCodeCreateInput(
                                 client_id=transaction.client_id,
@@ -1271,6 +1309,27 @@ class OidcService:
                         provider=provider,
                         details={"loginMethod": login_method},
                     )
+                    if transaction.browser_signup:
+                        browser_redirect = FANTRA_HOME
+                        if transaction.code_challenge is not None:
+                            if self._redis is None or transaction.redirect_uri != FANTRA_CALLBACK:
+                                raise RuntimeError("Invalid FANTRA signup handoff")
+                            handoff = await AuthHandoffStore(self._redis()).create(
+                                AuthHandoffCreateInput(
+                                    client_id="temis",
+                                    audience="temis",
+                                    redirect_uri=FANTRA_CALLBACK,
+                                    user_id=user_id,
+                                    login_method="oauth",
+                                    code_challenge=transaction.code_challenge,
+                                    code_challenge_method="S256",
+                                    state=transaction.state,
+                                )
+                            )
+                            browser_redirect = _url_with_query(
+                                FANTRA_CALLBACK, code=handoff,
+                                **({"state": transaction.state} if transaction.state else {}),
+                            )
                     if prepared_session is not None and self._sessions is not None:
                         await self._sessions.revoke(context.session_token)
         except Exception:
@@ -1282,6 +1341,11 @@ class OidcService:
                 except Exception as error:
                     self._report_cleanup_failure("revoke_sso_session", error)
             raise
+        if browser_redirect is not None:
+            return AuthorizationResult(
+                browser_redirect, session_token=prepared_session,
+                session_max_age=SSO_SESSION_TTL_SECONDS if prepared_session is not None else 0,
+            )
         if account_login and prepared_session is not None:
             return AuthorizationResult(
                 ACCOUNT_BROWSER_DESTINATION,

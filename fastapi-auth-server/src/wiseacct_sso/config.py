@@ -736,7 +736,7 @@ class Settings(BaseSettings):
         OidcClientRegistry(self.oidc_clients)
         if self.phone_signup_required and not any(
             client.allow_social_signup
-            and any(urlsplit(uri).hostname == "fantra.co.kr" for uri in client.redirect_uris)
+            and "https://fantra.co.kr/auth/callback" in client.redirect_uris
             for client in self.oidc_clients
         ):
             raise ValueError("PHONE_SIGNUP_REQUIRED requires FANTRA OIDC social signup")

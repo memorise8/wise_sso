@@ -25,6 +25,7 @@ from wiseacct_sso.application.oidc import (
     AuthorizationRequest,
     AuthorizationResult,
     AuthorizationStart,
+    FANTRA_CALLBACK,
     OidcRequestContext,
     OidcService,
     OidcServiceError,
@@ -301,6 +302,48 @@ def build_oidc_app(
         _set_transaction_cookies(response, start)
         if start.clear_session:
             _clear_session_cookie(response)
+        return response
+
+    @app.get("/oauth2/signup/{provider}", include_in_schema=False)
+    async def browser_signup(provider: str, request: Request) -> Response:
+        if account_service is None:
+            return _login_error_page("소셜 가입을 사용할 수 없습니다.", 404)
+        try:
+            selected = _provider(provider)
+            if selected not in providers:
+                raise ParseError("disabled provider")
+            required = ("client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method")
+            query = _query(request, allowed=frozenset(required))
+            state = challenge = None
+            if query:
+                values = _required_fields(query, required)
+                if (
+                    values["client_id"] != "temis"
+                    or values["redirect_uri"] != FANTRA_CALLBACK
+                    or values["code_challenge_method"] != "S256"
+                ):
+                    raise ParseError("unsupported signup handoff")
+                state = _bounded(values["state"], 512)
+                challenge = _bounded(values["code_challenge"], 128)
+            start = await account_service.browser_signup_start(
+                state=state, code_challenge=challenge
+            )
+        except ParseError:
+            return _account_error_page(
+                "회원가입", "가입 요청을 확인할 수 없습니다.", 400,
+                reauth_url="/signup", login_label="회원가입으로 돌아가기",
+            )
+        except OidcServiceError as error:
+            return _account_error_page(
+                "회원가입", error.description, error.status_code,
+                reauth_url="/signup", login_label="회원가입으로 돌아가기",
+            )
+        response = RedirectResponse(
+            f"/oauth2/providers/{selected}/start?"
+            f"{urlencode({'transaction': start.transaction_id})}",
+            status_code=303,
+        )
+        _set_transaction_cookies(response, start)
         return response
 
     @app.get("/oauth2/login", include_in_schema=False)

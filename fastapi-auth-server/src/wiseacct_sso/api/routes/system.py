@@ -77,16 +77,18 @@ def build_system_router(
         if filename == "auth-portal.html":
             page = (static_root / filename).read_text()
             if request.url.path == "/signup" and settings.phone_signup_required:
-                page = re.sub(
-                    r'<a\b[^>]*href="/auth/(?:google|naver|kakao)"[^>]*>.*?</a>',
-                    "",
-                    page,
-                    flags=re.DOTALL,
-                )
-                page = page.replace(
-                    '<div class="divider"><span>또는 이메일로 가입</span></div>',
-                    '<p><a href="https://fantra.co.kr/">FANTRA에서 소셜 계정으로 가입</a></p>',
-                )
+                for provider in ("google", "naver", "kakao"):
+                    if getattr(settings, f"oidc_{provider}_redirect_uri") is not None:
+                        page = page.replace(
+                            f'href="/auth/{provider}"', f'href="/oauth2/signup/{provider}"'
+                        )
+                    else:
+                        page = re.sub(
+                            rf'<a\b[^>]*href="/auth/{provider}"[^>]*>.*?</a>',
+                            "",
+                            page,
+                            flags=re.DOTALL,
+                        )
             for provider in ("naver", "kakao"):
                 client_key = (
                     settings.naver_client_id if provider == "naver" else settings.kakao_client_id
