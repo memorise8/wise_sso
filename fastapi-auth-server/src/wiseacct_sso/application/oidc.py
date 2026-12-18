@@ -168,8 +168,8 @@ class TokenResponse:
 @dataclass(frozen=True, slots=True)
 class UserInfo:
     sub: str
-    email: str
-    email_verified: Literal[True]
+    email: str | None
+    email_verified: bool
     name: str | None
     groups: tuple[str, ...]
     account_type: str | None = None
@@ -783,7 +783,12 @@ class OidcService:
             and self._signup_mail is not None
         )
         needs_email = user_id is None
-        if signup_enabled and user_id is not None and not transaction.browser_signup:
+        if (
+            signup_enabled
+            and user_id is not None
+            and not transaction.browser_signup
+            and transaction.client_id != "fantra-oidc"
+        ):
             async with self._database().connection() as connection:
                 needs_email = (
                     await self._identities.can_verify_social_email(
@@ -1099,7 +1104,7 @@ class OidcService:
                     id_token = self._id_tokens.issue(
                         OidcIdTokenIdentity(
                             user_id=identity.user_id,
-                            email=identity.email,
+                            email=identity.email if identity.email_verified else None,
                             email_verified=identity.email_verified,
                             name=identity.name,
                             groups=groups,
@@ -1163,8 +1168,8 @@ class OidcService:
                 )
             return UserInfo(
                 sub=identity.user_id,
-                email=identity.email,
-                email_verified=True,
+                email=identity.email if identity.email_verified else None,
+                email_verified=identity.email_verified,
                 name=identity.name,
                 groups=project_groups(identity, client),
                 account_type=identity.account_type,
@@ -1889,7 +1894,15 @@ class OidcService:
         *,
         allow_unverified_email: bool = False,
     ) -> tuple[OidcIdentity | None, str | None]:
-        denial = self._login_denial(user, allow_unverified_email=allow_unverified_email)
+        fantra_customer = (
+            client.client_id == "fantra-oidc"
+            and FANTRA_CALLBACK in client.redirect_uris
+            and user is not None
+            and user.user_type == "CUSTOMER"
+        )
+        denial = self._login_denial(
+            user, allow_unverified_email=allow_unverified_email or fantra_customer
+        )
         if denial is not None or user is None:
             return None, denial or "OIDC_EMAIL_UNVERIFIED"
         if (
