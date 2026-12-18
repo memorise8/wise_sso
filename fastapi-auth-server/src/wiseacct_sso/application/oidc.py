@@ -783,7 +783,7 @@ class OidcService:
             and self._signup_mail is not None
         )
         needs_email = user_id is None
-        if signup_enabled and user_id is not None:
+        if signup_enabled and user_id is not None and not transaction.browser_signup:
             async with self._database().connection() as connection:
                 needs_email = (
                     await self._identities.can_verify_social_email(
@@ -1230,7 +1230,17 @@ class OidcService:
                             status_code=403,
                         )
                 else:
-                    _, denial = self._eligible_identity(user, client)
+                    _, denial = self._eligible_identity(
+                        user,
+                        client,
+                        allow_unverified_email=(
+                            transaction.browser_signup
+                            and login_method == "oauth"
+                            and provider is not None
+                            and user is not None
+                            and user.user_type == "CUSTOMER"
+                        ),
+                    )
                 if denial is not None:
                     await self._create_audit(
                         connection,
@@ -1381,14 +1391,16 @@ class OidcService:
         return session
 
     async def _account_user(
-        self, connection: AsyncConnection, session: SsoSession
+        self, connection: AsyncConnection, session: SsoSession, *, phone_notice: bool = False
     ) -> OidcUserRecord:
         user = await self._identities.lock_user(connection, user_id=session.user_id)
         if (
             user is None
             or user.status != PersistenceUserStatus.ACTIVE
-            or not user.email_verified
-            or not user.email
+            or (
+                (not user.email_verified or not user.email)
+                and not (phone_notice and user.user_type == "CUSTOMER")
+            )
             or user.session_version != session.version
             or is_expired(user.account_expires_at, utc_now_ms())
         ):
@@ -1419,8 +1431,9 @@ class OidcService:
                 "login_required", "서비스에서 먼저 로그인해 주세요.", status_code=401
             )
         session = await self._account_session(token, csrf, mutation=action is not None)
+        phone_notice = await self._has_account_phone_notice(token)
         async with self._database().engine.begin() as connection:
-            user = await self._account_user(connection, session)
+            user = await self._account_user(connection, session, phone_notice=phone_notice)
             if user.user_type != "CUSTOMER" and not self._admin_eligible(user):
                 raise OidcServiceError(
                     "access_denied",
@@ -1457,10 +1470,18 @@ class OidcService:
             and await self._redis().get_raw(self._account_welcome_key(token)) is not None
         )
 
+    async def _has_account_phone_notice(self, token: str | None) -> bool:
+        return (
+            token is not None
+            and self._redis is not None
+            and await self._redis().get_raw(self._account_phone_notice_key(token)) is not None
+        )
+
     async def account_social_methods(self, token: str | None) -> AccountOverview:
         session = await self._account_session(token)
+        phone_notice = await self._has_account_phone_notice(token)
         async with self._database().engine.begin() as connection:
-            user = await self._account_user(connection, session)
+            user = await self._account_user(connection, session, phone_notice=phone_notice)
             providers = await self._identities.social_providers(connection, user.id)
         return AccountOverview(
             csrf=session.csrf,
@@ -1468,11 +1489,7 @@ class OidcService:
             welcome=await self._has_account_welcome(token),
             name=user.name,
             email=user.email,
-            phone_notice=(
-                token is not None
-                and self._redis is not None
-                and await self._redis().get_raw(self._account_phone_notice_key(token)) is not None
-            ),
+            phone_notice=phone_notice,
         )
 
     async def continue_social_signup(
@@ -1853,21 +1870,27 @@ class OidcService:
             result[user_id] = entries
         return {"users": result}
 
-    def _login_denial(self, user: OidcUserRecord | None) -> str | None:
+    def _login_denial(
+        self, user: OidcUserRecord | None, *, allow_unverified_email: bool = False
+    ) -> str | None:
         if user is None or user.status is not PersistenceUserStatus.ACTIVE:
             return "OIDC_USER_INACTIVE"
         now = datetime.fromtimestamp(self._clock_ms() / 1000, UTC).replace(tzinfo=None)
         if is_expired(user.account_expires_at, now):
             return "OIDC_ACCOUNT_EXPIRED"
-        if not user.email or not user.email_verified:
+        if not allow_unverified_email and (not user.email or not user.email_verified):
             return "OIDC_EMAIL_UNVERIFIED"
         return None
 
     def _eligible_identity(
-        self, user: OidcUserRecord | None, client: OidcClientPolicy
+        self,
+        user: OidcUserRecord | None,
+        client: OidcClientPolicy,
+        *,
+        allow_unverified_email: bool = False,
     ) -> tuple[OidcIdentity | None, str | None]:
-        denial = self._login_denial(user)
-        if denial is not None or user is None or not user.email:
+        denial = self._login_denial(user, allow_unverified_email=allow_unverified_email)
+        if denial is not None or user is None:
             return None, denial or "OIDC_EMAIL_UNVERIFIED"
         if (
             client.allowed_user_types is not None
@@ -1876,8 +1899,8 @@ class OidcService:
             return None, "OIDC_USER_TYPE_DENIED"
         identity = OidcIdentity(
             user_id=user.id,
-            email=user.email,
-            email_verified=True,
+            email=user.email or "",
+            email_verified=user.email_verified,
             name=user.name,
             roles=tuple(Role(role.service_key, role.name) for role in user.roles),
             account_type=user.user_type.lower() if user.user_type else None,
