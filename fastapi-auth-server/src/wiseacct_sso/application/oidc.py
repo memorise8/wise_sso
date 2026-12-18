@@ -83,6 +83,7 @@ from wiseacct_sso.persistence.models import utc_now_ms
 from wiseacct_sso.persistence.oidc import (
     OidcIdentityStore,
     OidcUserRecord,
+    SocialProviderAlreadyLinked,
     SocialSignupConflict,
     iter_admin_access_users,
 )
@@ -894,21 +895,38 @@ class OidcService:
         request_id: str | None = None,
         number: str | None = None,
     ) -> PhoneView:
-        await self._signup_profile(transaction_id, browser_binding, csrf_token)
+        _, profile = await self._signup_profile(transaction_id, browser_binding, csrf_token)
         phone = self._phone_verification
         if not self._signup_phone_required or self._redis is None or phone is None:
             raise OidcServiceError("invalid_request", "가입 문자 인증을 사용할 수 없습니다.")
         redis = self._redis()
-        if await OidcSocialEmailProofStore(redis).peek(
+        email = await OidcSocialEmailProofStore(redis).peek(
             token, signup_id=transaction_id, browser_binding=browser_binding
-        ) is None:
+        )
+        if email is None:
             raise OidcServiceError("invalid_request", "이메일 인증 요청이 만료되었습니다.")
+        async with self._database().connection() as connection:
+            already_linked = await self._identities.has_other_social_identity_for_email(
+                connection, email=email, provider=profile.provider,
+                provider_user_id=profile.provider_user_id,
+            )
+        if already_linked:
+            raise self._social_provider_already_linked(profile.provider)
         key = f"signup:{transaction_id}"
         if request_id is not None:
             await phone.issue(
                 redis, key, token, context.ip_address or "unknown", request_id, number
             )
         return await phone.pending_view(redis, key, token)
+
+    @staticmethod
+    def _social_provider_already_linked(provider: str) -> OidcServiceError:
+        name = {"kakao": "카카오", "naver": "네이버", "google": "Google"}[provider]
+        return OidcServiceError(
+            "social_provider_already_linked",
+            f"이 계정에는 이미 다른 {name} 계정이 연결돼 있습니다. 기존 로그인 방법으로 로그인해 주세요.",
+            status_code=409,
+        )
 
     async def confirm_social_signup(
         self,
@@ -972,6 +990,8 @@ class OidcService:
                 )
                 if enrollment and enrollment[1] and verified_number is not None and phone:
                     await phone.save_verified(connection, enrollment[0], verified_number)
+        except SocialProviderAlreadyLinked:
+            raise self._social_provider_already_linked(profile.provider) from None
         except (IntegrityError, SocialSignupConflict):
             raise OidcServiceError("invalid_request", "가입 요청을 다시 시작해 주세요.") from None
         if enrollment is None:
