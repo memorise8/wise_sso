@@ -41,7 +41,7 @@ class OidcSigningSettings(Protocol):
 @dataclass(frozen=True, slots=True)
 class OidcIdTokenIdentity:
     user_id: str
-    email: str
+    email: str | None
     email_verified: bool
     name: str | None
     groups: tuple[str, ...]
@@ -122,8 +122,8 @@ class OidcIdTokenSigner:
     ) -> str:
         if (
             not identity.user_id
-            or not identity.email
-            or not identity.email_verified
+            or (identity.email_verified and not identity.email)
+            or (not identity.email_verified and identity.email is not None)
             or not client_id
             or (identity.name is not None and not identity.name)
             or (nonce is not None and not nonce)
@@ -134,7 +134,6 @@ class OidcIdTokenSigner:
         expires_at = issued_at + timedelta(seconds=self._expires_in_seconds)
         payload: dict[str, object] = {
             "sub": identity.user_id,
-            "email": identity.email,
             "email_verified": identity.email_verified,
             "groups": list(identity.groups),
             "iat": int(issued_at.timestamp()),
@@ -142,6 +141,8 @@ class OidcIdTokenSigner:
             "iss": self._issuer,
             "aud": client_id,
         }
+        if identity.email is not None:
+            payload["email"] = identity.email
         if auth_time is not None:
             if type(auth_time) is not int or not 0 <= auth_time <= int(issued_at.timestamp()):
                 raise ValueError("Invalid authentication time")

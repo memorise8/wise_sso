@@ -39,6 +39,7 @@ from wiseacct_sso.application.admin import Phase6AdminService
 from wiseacct_sso.application.auth import Phase5AuthService
 from wiseacct_sso.application.invitations import EmployeeInvitationService
 from wiseacct_sso.application.oidc import OidcService
+from wiseacct_sso.application.phone_verification import PhoneVerification
 from wiseacct_sso.application.service_clients import ServiceClientAuth
 from wiseacct_sso.application.service_invitations import ServiceInvitationService
 from wiseacct_sso.application.service_password_change import ServicePasswordChangeService
@@ -55,6 +56,7 @@ from wiseacct_sso.infrastructure.oidc_state import (
 from wiseacct_sso.infrastructure.oidc_tokens import OidcAccessTokenStore, OidcIdTokenSigner
 from wiseacct_sso.infrastructure.redis import RedisOptions, RedisStateStore
 from wiseacct_sso.infrastructure.security import AsyncPasswordHasher, JwtTokenCodec
+from wiseacct_sso.infrastructure.sens_sms import SensSmsSender
 from wiseacct_sso.infrastructure.sso_sessions import SsoSessionStore
 from wiseacct_sso.lifecycle import LifecycleHooks, create_lifespan
 from wiseacct_sso.logging import configure_logging
@@ -234,6 +236,14 @@ def create_runtime_app() -> FastAPI:
     frontend_origin = _frontend_origin(settings.frontend_redirect_url)
     mail_service = create_mail_service(settings)
     token_codec = JwtTokenCodec.from_settings(settings)
+    phone_secret = settings.phone_verification_secret or settings.lab_phone_secret
+    phone_sens = settings.phone_sens or settings.lab_phone_sens
+    phone_verification = (
+        PhoneVerification(
+            phone_secret, sens=SensSmsSender(phone_sens) if phone_sens is not None else None
+        )
+        if phone_secret is not None else None
+    )
     phase5_services = Phase5AuthService(
         database=runtime_database,
         redis=runtime_redis,
@@ -247,11 +257,16 @@ def create_runtime_app() -> FastAPI:
         rate_limit_window_seconds=settings.auth_rate_limit_window_seconds,
         rate_limit_max_requests=settings.auth_rate_limit_max_requests,
         mail=mail_service,
-        verification_url_base=f"{frontend_origin}/verify-email",
+        verification_url_base=(
+            f"{settings.oidc_public_origin}/verify-email"
+            if settings.phone_signup_required else f"{frontend_origin}/verify-email"
+        ),
         password_reset_url_base=f"{frontend_origin}/password-reset",
         auth_clients=settings.auth_clients,
         provider_config=lambda provider: provider_config_for(settings, provider),
         oauth_client=None,
+        signup_phone=phone_verification if settings.phone_signup_required else None,
+        signup_origin=settings.oidc_public_origin or "",
     )
     phase6_services = Phase6AdminService(database=runtime_database, tokens=token_codec)
     oidc_app: ASGIApp | None = None
@@ -274,6 +289,8 @@ def create_runtime_app() -> FastAPI:
             redis=runtime_redis,
             signup_mail=mail_service,
             signup_origin=settings.oidc_public_origin,
+            signup_phone_required=settings.phone_signup_required,
+            phone_verification=phone_verification,
         )
         invitation_service = EmployeeInvitationService(
             database=runtime_database,
@@ -289,6 +306,7 @@ def create_runtime_app() -> FastAPI:
             service=oidc_service,
             portal_service=oidc_service,
             signup_service=oidc_service,
+            password_signup_service=phase5_services if settings.phone_signup_required else None,
             account_service=oidc_service,
             admin_services=phase6_services,
             invitation_service=invitation_service,

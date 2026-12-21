@@ -1,5 +1,6 @@
 import pytest
 from pydantic import ValidationError
+from test_config import replace_signing_key
 
 from wiseacct_sso.config import Settings
 from wiseacct_sso.infrastructure.security import DUMMY_PASSWORD_HASH
@@ -146,3 +147,57 @@ def test_service_client_settings_are_strict(
 def test_service_clients_need_oidc(synthetic_settings: Settings) -> None:
     with pytest.raises(ValidationError):
         settings_with(synthetic_settings, service_clients=[_service_client()])
+
+
+def test_production_phone_requires_sens_secret_and_production_origin(
+    synthetic_settings: Settings,
+) -> None:
+    sens = {
+        "service_id": "ncp:sms:kr:1234:fixture",
+        "sender_number": "021234567",
+        "access_key": "fixture-access",
+        "secret_key": "fixture-secret",
+    }
+    production = {
+        "node_env": "production",
+        "mail_provider": "smtp",
+        "smtp_host": "smtp.example.test",
+        "jwt_refresh_secret": "production-fixture-refresh-secret",
+        "oidc_enabled": True,
+        "oidc_clients": [oidc_policy()],
+        "oidc_public_origin": "https://auth.wiseaccounting.co.kr",
+    }
+    replace_signing_key(production, "production-key-1")
+    assert settings_with(synthetic_settings, **production).phone_sens is None
+    with pytest.raises(ValidationError, match="Configure PHONE_VERIFICATION_SECRET"):
+        settings_with(synthetic_settings, **production, phone_sens=sens)
+    with pytest.raises(ValidationError, match="Wise Lab"):
+        settings_with(synthetic_settings, **production, lab_phone_secret="ab" * 32)
+    valid = {"phone_sens": sens, "phone_verification_secret": "ab" * 32}
+    assert settings_with(synthetic_settings, **production, **valid).phone_sens is not None
+    with pytest.raises(ValidationError, match="requires production SENS"):
+        settings_with(synthetic_settings, **production, phone_signup_required=True)
+    with pytest.raises(ValidationError, match="requires FANTRA OIDC social signup"):
+        settings_with(synthetic_settings, **production, **valid, phone_signup_required=True)
+    fantra_policy = oidc_policy(
+        clientId="fantra",
+        redirectUris=["https://fantra.co.kr/auth/callback"],
+        allowedUserTypes=["CUSTOMER", "EMPLOYEE"],
+        requiredRoles=[{"serviceKey": "fantra", "name": "user"}],
+        groupsServiceKeys=["fantra"],
+        allowSocialSignup=True,
+    )
+    activated_settings = settings_with(
+        synthetic_settings,
+        **(production | {"oidc_clients": [fantra_policy]}),
+        **valid,
+        phone_signup_required=True,
+    )
+    assert activated_settings.phone_signup_required
+    assert activated_settings.oidc_clients[0].required_roles[0].service_key == "fantra"
+    with pytest.raises(ValidationError, match="production OIDC origin"):
+        settings_with(
+            synthetic_settings,
+            **(production | {"oidc_public_origin": "https://auth-lab.wiseaccounting.co.kr"}),
+            **valid,
+        )
