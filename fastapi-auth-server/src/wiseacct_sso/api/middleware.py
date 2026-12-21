@@ -798,7 +798,8 @@ class SecurityHeadersMiddleware:
                         name == "referrer-policy"
                         and headers.get(name) == "origin"
                         and (
-                            scope.get("path") == "/oauth2/social-signup/confirm"
+                            scope.get("path")
+                            in {"/oauth2/social-signup/confirm", "/oauth2/social-signup/email"}
                             or scope.get("path")
                             in {
                                 "/oauth2/providers/google/callback",
