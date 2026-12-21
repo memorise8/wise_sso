@@ -7,6 +7,7 @@ import html
 import json
 import secrets
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
@@ -616,14 +617,19 @@ def build_oidc_app(
                         request_id=secrets.token_urlsafe(18),
                         number=_bounded(values.get("value", ""), 32) if action == "send" else None,
                     )
-                    return _signup_phone_page(transaction, csrf, token, view)
+                    return _signup_phone_page(
+                        transaction, csrf, token, view,
+                        message="인증번호를 다시 보냈습니다." if action == "resend" else "",
+                        message_tone="success",
+                    )
                 result = await signup_service.confirm_social_signup(
                     **arguments, phone_code=_bounded(values.get("value", ""), 6)
                 )
             except PhoneVerificationError as error:
                 view = await signup_service.social_signup_phone(**arguments)
                 return _signup_phone_page(
-                    transaction, csrf, token, view, message=str(error), status=error.status
+                    transaction, csrf, token, view, message=str(error), status=error.status,
+                    code_error=action == "verify",
                 )
         except ParseError:
             return _account_error_page(
@@ -689,10 +695,14 @@ def build_oidc_app(
                 return _signup_phone_page(
                     None, None, token, view, message=str(error), status=error.status,
                     action_url=PASSWORD_SIGNUP_PHONE_PATH,
+                    code_error=request.method == "POST" and action == "verify",
                 )
             if isinstance(result, PhoneView):
+                resent = request.method == "POST" and action == "resend"
                 return _signup_phone_page(
-                    None, None, token, result, action_url=PASSWORD_SIGNUP_PHONE_PATH
+                    None, None, token, result, action_url=PASSWORD_SIGNUP_PHONE_PATH,
+                    message="인증번호를 다시 보냈습니다." if resent else "",
+                    message_tone="success",
                 )
             if result.redirect_url:
                 return RedirectResponse(result.redirect_url, status_code=303)
@@ -737,7 +747,7 @@ def build_oidc_app(
         )
 
     async def render_account(
-        request: Request, *, message: str = "", status: int = 200
+        request: Request, *, message: str = "", status: int = 200, code_error: bool = False
     ) -> Response:
         from_phone_notice = request.query_params.get("notice") == "1"
         if account_service is None:
@@ -762,6 +772,8 @@ def build_oidc_app(
         social_rows: list[str] = []
         phone_section = ""
         phone_registered = False
+        phone_view: PhoneView | None = None
+        phone_csrf = csrf
         for provider in OAUTH_PROVIDERS:
             if provider not in connected and provider not in providers:
                 continue
@@ -794,8 +806,9 @@ def build_oidc_app(
                     )
             else:
                 phone_registered = phone.registered is not None
+                phone_view = phone
                 phone_section = _phone_section(
-                    phone_csrf, phone, message=message, notice=account.phone_notice
+                    phone_csrf, phone, message=message, code_error=code_error
                 )
         welcome_note = ""
         continue_form = ""
@@ -810,27 +823,9 @@ def build_oidc_app(
                 '<button class="primary-button" type="submit">서비스로 계속하기</button></form>'
             )
         if account.phone_notice:
-            label = "서비스로 계속하기" if phone_registered else "나중에 하기"
-            return HTMLResponse(
-                '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
-                '<meta name="viewport" content="width=device-width, initial-scale=1">'
-                '<link rel="stylesheet" href="/assets/admin-dashboard.css">'
-                '<link rel="stylesheet" href="/assets/account.css?v=2">'
-                '<title>휴대전화 인증 · Wise Accounting</title></head><body>'
-                '<main class="account-shell" id="phone-notice">'
-                '<header class="topbar account-topbar"><div>'
-                '<p class="eyebrow">Wise Accounting 통합계정</p>'
-                '<h1>휴대전화 인증</h1></div></header>'
-                + (
-                    '<section class="panel account-card"><p>휴대전화 번호가 인증됐습니다.</p></section>'
-                    if phone_registered else phone_section
-                )
-                + '<section class="panel account-card">'
-                '<form method="post" action="/oauth2/account/continue">'
-                f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
-                f'<button class="secondary-button" type="submit">{label}</button>'
-                '</form></section></main></body></html>',
-                status_code=status,
+            return _phone_notice_page(
+                phone_csrf, phone_view, registered=phone_registered, message=message,
+                code_error=code_error, status=status,
             )
         back_link = ""
         if lab_customer_origin and not welcome and not account.phone_notice:
@@ -849,7 +844,8 @@ def build_oidc_app(
             '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             '<link rel="stylesheet" href="/assets/admin-dashboard.css?v=20261115-security-highlight">'
-            '<link rel="stylesheet" href="/assets/account.css?v=2">'
+            '<link rel="stylesheet" href="/assets/account.css?v=3">'
+            f"{_PHONE_JS}"
             '<title>내 정보 · Wise Accounting</title></head><body>'
             '<main class="account-shell"><header class="topbar account-topbar">'
             '<div><p class="eyebrow">Wise Accounting 통합계정</p><h1>내 정보</h1></div>'
@@ -913,7 +909,9 @@ def build_oidc_app(
                 )
             return _account_error_page(title, error.description, error.status_code)
         except PhoneVerificationError as error:
-            return await render_account(request, message=str(error), status=error.status)
+            return await render_account(
+                request, message=str(error), status=error.status, code_error=action == "verify"
+            )
         destination = (
             "/oauth2/account?notice=1#phone-notice" if from_phone_notice else "/oauth2/account#phone"
         )
@@ -1336,7 +1334,7 @@ def _social_signup_email_sent_page(transaction: str, csrf: str, email: str) -> H
     return HTMLResponse(
         '<!doctype html><html lang="ko"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        '<link rel="stylesheet" href="/assets/auth.css?v=20261126a">'
+        '<link rel="stylesheet" href="/assets/auth.css?v=20261221a">'
         '<title>확인 메일을 보냈습니다</title><main class="auth-shell">'
         '<section class="auth-panel"><h1>확인 메일을 보냈습니다</h1>'
         f"<p><strong>{html.escape(email)}</strong>(으)로 확인 메일을 보냈습니다. "
@@ -1372,7 +1370,7 @@ def _social_signup_page(
     return HTMLResponse(
         '<!doctype html><html lang="ko"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        '<link rel="stylesheet" href="/assets/auth.css?v=20261126a">'
+        '<link rel="stylesheet" href="/assets/auth.css?v=20261221a">'
         f'<title>{title}</title><main class="auth-shell">'
         f'<section class="auth-panel"><h1>{title}</h1>'
         f'<form method="post" action="/oauth2/social-signup/{action}">'
@@ -1383,6 +1381,95 @@ def _social_signup_page(
     )
 
 
+PHONE_ASSET_VERSION = "20261221a"
+_AUTH_CSS = f'<link rel="stylesheet" href="/assets/auth.css?v={PHONE_ASSET_VERSION}">'
+_PHONE_JS = f'<script defer src="/assets/phone.js?v={PHONE_ASSET_VERSION}"></script>'
+_INVALID_CODE = ' aria-invalid="true" aria-describedby="phone-message"'
+_LAB_PHONE_HINT = "Wise Lab 테스트 번호 010-0000-0000~010-0000-0009를 사용할 수 있습니다."
+
+
+def _seconds_left(deadline: int | None, now: int) -> int | None:
+    if deadline is None:
+        return None
+    return min(max(deadline - now, 0), 3600)
+
+
+def _clock(seconds: int) -> str:
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def _phone_steps(
+    action_url: str,
+    hidden: Callable[[], str],
+    view: PhoneView,
+    *,
+    verify_label: str,
+    message: str = "",
+    message_tone: str = "error",
+    code_error: bool = False,
+    now: int | None = None,
+) -> str:
+    """Number step, then code step: the auth.css phone verification flow."""
+    now = int(time.time()) if now is None else now
+    url = html.escape(action_url, quote=True)
+
+    def form(action: str, inner: str, css: str = "auth-form") -> str:
+        return (
+            f'<form class="{css}" method="post" action="{url}">{hidden()}'
+            f'<input type="hidden" name="action" value="{action}">{inner}</form>'
+        )
+
+    notice = ""
+    if message:
+        role = "alert" if message_tone == "error" else "status"
+        notice = (
+            f'<p class="notice" data-tone="{message_tone}" role="{role}" id="phone-message">'
+            f"{html.escape(message)}</p>"
+        )
+    hint = "문자로 6자리 인증번호를 보냅니다." if view.sends_sms else _LAB_PHONE_HINT
+    send = form(
+        "send",
+        '<label><span>휴대전화 번호</span>'
+        '<input name="value" type="tel" inputmode="tel" autocomplete="tel"'
+        ' placeholder="010-1234-5678" maxlength="24" required>'
+        f'<span class="field-hint">{hint}</span></label>'
+        '<button class="primary-button" type="submit">인증번호 받기</button>',
+    )
+    if not view.pending:
+        return notice + send
+    left = _seconds_left(view.expires_at, now)
+    wait = _seconds_left(view.resend_at, now) or 0
+    timer = (
+        f'<span class="timer" data-phone-expires="{left}" aria-live="off">'
+        f"{_clock(left)} 남음</span>"
+        if left is not None else ""
+    )
+    invalid = _INVALID_CODE if code_error and message else ""
+    lab = (
+        f'<p class="field-hint">랩 수신함 <code>{html.escape(view.lab_code)}</code></p>'
+        if view.lab_code else ""
+    )
+    return (
+        '<details class="sent-to"><summary>'
+        f'<span><strong>{html.escape(view.pending)}</strong>로 보냈습니다</span>'
+        f'<span class="sent-to-change">번호 바꾸기</span></summary>{send}</details>'
+        f"{lab}{notice}"
+        + form(
+            "verify",
+            f'<label><span class="label-row"><span>인증번호 6자리</span>{timer}</span>'
+            '<input class="code-input" name="value" inputmode="numeric" pattern="[0-9]{6}"'
+            f' maxlength="6" autocomplete="one-time-code" required{invalid}></label>'
+            f'<button class="primary-button" type="submit">{html.escape(verify_label)}</button>',
+        )
+        + form(
+            "resend",
+            f'<button class="text-button" type="submit" data-phone-resend="{wait}">'
+            "인증번호 다시 받기</button>",
+            css="link-row center",
+        )
+    )
+
+
 def _signup_phone_page(
     transaction: str | None,
     csrf: str | None,
@@ -1390,6 +1477,8 @@ def _signup_phone_page(
     view: PhoneView,
     *,
     message: str = "",
+    message_tone: str = "error",
+    code_error: bool = False,
     status: int = 200,
     action_url: str = "/oauth2/social-signup/phone",
 ) -> HTMLResponse:
@@ -1398,50 +1487,92 @@ def _signup_phone_page(
         for name, value in (("transaction", transaction), ("csrf_token", csrf), ("token", token))
         if value is not None
     )
-    send = (
-        f'<form method="post" action="{html.escape(action_url, quote=True)}">'
-        f'{fields}<input type="hidden" name="action" value="send">'
-        '<label>휴대전화 번호 <input name="value" type="tel" autocomplete="tel" required></label>'
-        '<button type="submit">인증번호 발급</button></form>'
+    steps = _phone_steps(
+        action_url, lambda: fields, view, verify_label="인증하고 가입 완료",
+        message=message, message_tone=message_tone, code_error=code_error,
     )
-    content = send
-    if view.pending:
-        inbox = (
-            f"<p>랩 수신함 <code>{html.escape(view.lab_code)}</code></p>"
-            if view.lab_code else ""
-        )
-        content = (
-            f'<p>{html.escape(view.pending)}로 발급했습니다.</p>{inbox}'
-            f'<form method="post" action="{html.escape(action_url, quote=True)}">'
-            f'{fields}<input type="hidden" name="action" value="verify">'
-            '<label>인증번호 <input name="value" inputmode="numeric"'
-            ' pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></label>'
-            '<button type="submit">인증하고 가입 계속하기</button></form>'
-            f'<form method="post" action="{html.escape(action_url, quote=True)}">'
-            f'{fields}<button name="action" value="resend" type="submit">인증번호 재발송</button></form>'
-            f'<details><summary>휴대전화 번호 변경</summary>{send}</details>'
-        )
-    notice = f'<p role="alert">{html.escape(message)}</p>' if message else ""
     return HTMLResponse(
-        '<!doctype html><html lang="ko"><meta charset="utf-8">'
+        '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        '<link rel="stylesheet" href="/assets/auth.css?v=20261126a">'
-        '<title>가입 휴대전화 인증</title><main class="auth-shell">'
-        '<section class="auth-panel"><h1>가입 휴대전화 인증</h1>'
-        '<p>가입을 계속하려면 문자 인증을 완료해 주세요.</p>'
-        f'{notice}{content}</section></main></html>',
+        f"{_AUTH_CSS}{_PHONE_JS}"
+        '<title>휴대전화 인증 · 회원가입</title></head><body><main class="auth-shell">'
+        '<section class="auth-panel" aria-labelledby="auth-title">'
+        '<p class="step-label">회원가입 마지막 단계</p>'
+        '<div class="heading-group"><h1 id="auth-title">휴대전화 인증</h1>'
+        "<p>가입을 마치려면 본인 휴대전화로 인증해 주세요.</p></div>"
+        f"{steps}"
+        '<p class="fine-print">휴대전화 번호는 본인 확인과 계정 보호에만 사용합니다.</p>'
+        "</section></main></body></html>",
         status_code=status,
         headers={"referrer-policy": "origin"},
     )
 
 
-def _phone_section(
-    csrf: str, view: PhoneView, *, message: str = "", notice: bool = False
-) -> str:
-    form_url = "/oauth2/account/phone?notice=1" if notice else "/oauth2/account/phone"
+def _phone_notice_page(
+    csrf: str,
+    view: PhoneView | None,
+    *,
+    registered: bool,
+    message: str = "",
+    code_error: bool = False,
+    status: int = 200,
+) -> HTMLResponse:
+    """The one-time phone prompt shown right after a customer logs in."""
+    escaped_csrf = html.escape(csrf, quote=True)
 
-    def form(action: str, label: str, fields: str = "") -> str:
-        style = {
+    def hidden() -> str:
+        return (
+            f'<input type="hidden" name="csrf_token" value="{escaped_csrf}">'
+            f'<input type="hidden" name="request_id" value="{secrets.token_urlsafe(18)}">'
+        )
+
+    continue_form = (
+        '<form class="{css}" method="post" action="/oauth2/account/continue">'
+        f'<input type="hidden" name="csrf_token" value="{escaped_csrf}">'
+        '<button class="{button}" type="submit">{label}</button></form>'
+    )
+    if registered:
+        body = (
+            '<p class="notice" data-tone="success" role="status">휴대전화 번호가 인증됐습니다.</p>'
+            + continue_form.format(
+                css="auth-form", button="primary-button", label="서비스로 계속하기"
+            )
+        )
+    elif view is None:
+        body = (
+            '<p class="notice" data-tone="error" role="alert">'
+            "휴대전화 인증 정보를 불러올 수 없습니다.</p>"
+            + continue_form.format(css="link-row center", button="text-button", label="나중에 하기")
+        )
+    else:
+        body = _phone_steps(
+            "/oauth2/account/phone?notice=1", hidden, view, verify_label="인증하고 계속하기",
+            message=message, code_error=code_error,
+        ) + continue_form.format(css="link-row center", button="text-button", label="나중에 하기")
+    return HTMLResponse(
+        '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"{_AUTH_CSS}{_PHONE_JS}"
+        '<title>휴대전화 인증 · Wise Accounting</title></head><body>'
+        '<main class="auth-shell" id="phone-notice">'
+        '<section class="auth-panel" aria-labelledby="auth-title">'
+        '<div class="heading-group"><h1 id="auth-title">휴대전화 번호 등록</h1>'
+        "<p>계정을 안전하게 지키고 분실 시 본인 확인을 위해 "
+        "휴대전화 번호를 등록해 주세요.</p></div>"
+        f"{body}</section></main></body></html>",
+        status_code=status,
+    )
+
+
+def _phone_section(
+    csrf: str, view: PhoneView, *, message: str = "", code_error: bool = False,
+    now: int | None = None,
+) -> str:
+    now = int(time.time()) if now is None else now
+    form_url = "/oauth2/account/phone"
+
+    def form(action: str, label: str, fields: str = "", style: str = "", extra: str = "") -> str:
+        style = style or {
             "send": "primary-button", "verify": "primary-button", "remove": "danger-button"
         }.get(action, "secondary-button")
         return (
@@ -1449,65 +1580,81 @@ def _phone_section(
             f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
             f'<input type="hidden" name="request_id" value="{secrets.token_urlsafe(18)}">'
             f'<input type="hidden" name="action" value="{action}">'
-            f'{fields}<button class="{style}" type="submit">{label}</button></form>'
+            f'{fields}<button class="{style}" type="submit"{extra}>{label}</button></form>'
         )
 
     def local_time(value: datetime) -> str:
-        return value.astimezone(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M:%S KST")
+        return value.astimezone(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M KST")
 
     content = [
         '<section id="phone" class="panel account-card" aria-labelledby="account-phone-heading">',
-        '<h2 id="account-phone-heading">휴대전화 인증</h2>',
+        '<h2 id="account-phone-heading">휴대전화</h2>',
         '<p class="panel-lead">입력한 휴대전화 번호로 인증 문자를 보냅니다.</p>'
-        if view.sends_sms else
-        '<p class="panel-lead">Wise Lab 테스트 번호 010-0000-0000~010-0000-0009를 '
-        '사용할 수 있습니다.</p>',
+        if view.sends_sms else f'<p class="panel-lead">{_LAB_PHONE_HINT}</p>',
     ]
     if message:
-        content.append(f'<p class="attention" role="alert">{html.escape(message)}</p>')
+        content.append(
+            f'<p class="attention" role="alert" id="phone-message">{html.escape(message)}</p>'
+        )
+    if view.registered and view.verified_at:
+        content.append(
+            '<div class="account-row account-phone-state"><div>'
+            f'<strong>{html.escape(view.registered)}</strong> '
+            '<span class="badge" data-status="ACTIVE">인증 완료</span>'
+            f'<p class="panel-lead">마지막 인증 {local_time(view.verified_at)}</p></div></div>'
+        )
+    elif not view.pending:
+        content.append("<p>등록된 번호가 없습니다.</p>")
+    field_label = "새 휴대전화 번호" if view.registered else "휴대전화 번호"
+    send = form(
+        "send",
+        "인증번호 받기",
+        f'<label>{field_label} <input name="value" type="tel" inputmode="tel" autocomplete="tel" '
+        'placeholder="010-1234-5678" maxlength="24" required></label>',
+    )
+    if view.pending:
+        left = _seconds_left(view.expires_at, now)
+        wait = _seconds_left(view.resend_at, now) or 0
+        timer = (
+            f'<span class="account-phone-timer" data-phone-expires="{left}">'
+            f"{_clock(left)} 남음</span>"
+            if left is not None else ""
+        )
+        invalid = _INVALID_CODE if code_error and message else ""
+        prefix = "새 번호 " if view.registered else ""
+        content.extend((
+            '<div class="account-phone-step">',
+            '<details class="account-phone-sent"><summary>'
+            f'<span>{prefix}<strong>{html.escape(view.pending)}</strong>로 보냈습니다</span>'
+            f'<span class="account-phone-change">번호 바꾸기</span></summary>{send}</details>',
+            f'<p class="account-inbox">랩 수신함 <code>{html.escape(view.lab_code)}</code></p>'
+            if view.lab_code else "",
+            form(
+                "verify", "인증하고 번호 변경" if view.registered else "인증하고 등록",
+                f'<label><span class="account-phone-label">인증번호 6자리{timer}</span>'
+                '<input name="value" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"'
+                f' autocomplete="one-time-code" required{invalid}></label>',
+            ),
+            form(
+                "resend", "인증번호 다시 받기", style="account-text-button",
+                extra=f' data-phone-resend="{wait}"',
+            ),
+            "</div>",
+        ))
+    elif view.registered:
+        content.append(
+            '<details class="account-phone-edit"><summary>번호 변경</summary>'
+            '<p class="panel-lead">새 번호를 인증하면 기존 번호가 바뀝니다.</p>'
+            f"{send}</details>"
+        )
+    else:
+        content.append(send)
     if view.registered and view.verified_at:
         content.extend((
-            '<div class="account-row account-phone-state"><div>',
-            f'<strong>{view.registered}</strong> '
-            '<span class="badge" data-status="ACTIVE">인증 완료</span>',
-            f'<p class="panel-lead">마지막 인증 {local_time(view.verified_at)}</p></div>',
-            '</div>',
             '<details class="account-phone-delete"><summary>등록 번호 삭제</summary>',
             '<p class="panel-lead">등록한 번호와 마지막 인증 시각을 삭제할까요?</p>',
             form("remove", "번호 삭제 확인"),
-            '</details>',
-        ))
-    else:
-        content.append("<p>등록된 번호가 없습니다.</p>")
-    if view.registered:
-        content.append(
-            '<h3>새 번호로 변경</h3>'
-            '<p class="panel-lead">새 번호를 인증하면 기존 번호가 변경됩니다.</p>'
-        )
-    field_label = "새 휴대전화 번호" if view.registered else "휴대전화 번호"
-    content.append(form(
-        "send",
-        "인증번호 발급",
-        f'<label>{field_label} <input name="value" type="tel" autocomplete="tel" '
-        'placeholder="010-0000-0000" maxlength="24" required></label>',
-    ))
-    if view.pending and view.expires_at is not None and view.resend_at is not None:
-        expiry = local_time(datetime.fromtimestamp(view.expires_at, ZoneInfo("UTC")))
-        next_send = local_time(datetime.fromtimestamp(view.resend_at, ZoneInfo("UTC")))
-        content.extend((
-            '<div class="account-inbox">',
-            f'<p><strong>인증 대기</strong> · {view.pending}</p>',
-            f'<p class="panel-lead">만료 {expiry} · 재발송 가능 {next_send}</p>',
-            '<p>휴대전화로 받은 인증번호를 입력해 주세요.</p>'
-            if view.sends_sms else
-            f'<p>랩 수신함 <code>{html.escape(view.lab_code or "")}</code></p>',
-            '</div>',
-            form(
-                "verify", "인증 확인",
-                '<label>인증번호 <input name="value" inputmode="numeric"'
-                ' pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></label>',
-            ),
-            form("resend", "인증번호 재발송"),
+            "</details>",
         ))
     content.append("</section>")
     return "".join(content)
@@ -1524,7 +1671,7 @@ def _account_error_page(
     return HTMLResponse(
         '<!doctype html><html lang="ko"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        '<link rel="stylesheet" href="/assets/auth.css?v=20261126a">'
+        '<link rel="stylesheet" href="/assets/auth.css?v=20261221a">'
         f'<title>{html.escape(title)}</title><main class="auth-shell">'
         f'<section class="auth-panel"><h1>{html.escape(title)}</h1>'
         f"<p>{html.escape(message)}</p>"
@@ -1538,7 +1685,7 @@ def _login_error_page(message: str, status_code: int) -> HTMLResponse:
     return HTMLResponse(
         '<!doctype html><html lang="ko"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        '<link rel="stylesheet" href="/assets/auth.css?v=20261126a">'
+        '<link rel="stylesheet" href="/assets/auth.css?v=20261221a">'
         '<title>로그인 오류</title><main class="auth-shell"><section class="auth-panel">'
         '<div class="heading-group"><h1>로그인할 수 없습니다</h1>'
         f"<p>{html.escape(message)}</p></div>"
