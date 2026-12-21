@@ -815,10 +815,12 @@ def test_lab_phone_route_requires_origin_and_keeps_inbox_out_of_cache() -> None:
     assert "<h1>내 정보</h1>" in inbox.text
     assert "고객 &lt;테스트&gt;" in inbox.text
     assert "customer@example.test" in inbox.text
-    assert 'href="/assets/account.css?v=2"' in inbox.text
+    assert 'href="/assets/account.css?v=3"' in inbox.text
+    assert 'src="/assets/phone.js?v=' in inbox.text
     assert 'id="account-social-heading"' in inbox.text
     assert 'id="account-phone-heading"' in inbox.text
-    assert "새 번호로 변경" in inbox.text and "번호 삭제 확인" in inbox.text
+    assert "새 번호 <strong>010-****-0003</strong>로 보냈습니다" in inbox.text
+    assert "인증하고 번호 변경" in inbox.text and "번호 삭제 확인" in inbox.text
     assert "010-****-0004" in inbox.text and "010-****-0003" in inbox.text
     assert "654321" in inbox.text and "010-0000-0003" not in inbox.text
     data = {"action": "send", "request_id": "request-1", "value": "010-0000-0003"}
@@ -903,14 +905,19 @@ def test_password_signup_phone_form_continues_after_sms() -> None:
     assert client.post(path, data=send).status_code == 400
     issued = client.post(path, data=send, headers={"origin": origin})
     assert "010-****-5678" in issued.text
-    assert "인증하고 가입 계속하기" in issued.text
-    assert '<details><summary>휴대전화 번호 변경</summary>' in issued.text
-    assert issued.text.index('autocomplete="one-time-code"') < issued.text.index('autocomplete="tel"')
+    assert "인증하고 가입 완료" in issued.text
+    assert '<details class="sent-to"><summary>' in issued.text
+    assert '<span class="sent-to-change">번호 바꾸기</span></summary>' in issued.text
+    # The number form is folded inside the "번호 바꾸기" details; the code form follows it.
+    assert issued.text.index("</details>") < issued.text.index('autocomplete="one-time-code"')
+    assert "인증번호를 다시 보냈습니다." not in issued.text
     resent = client.post(
         path, data={"token": "email-proof", "action": "resend"}, headers={"origin": origin}
     )
     assert resent.status_code == 200
     assert "010-****-5678" in resent.text
+    resent_notice = 'data-tone="success" role="status" id="phone-message">인증번호를 다시 보냈습니다.'
+    assert resent_notice in resent.text
     verified = client.post(
         path, data=send | {"action": "verify", "value": "654321"}, headers={"origin": origin}
     )
@@ -944,7 +951,8 @@ def test_signup_phone_form_requires_bound_browser_and_returns_oidc_code_after_ve
     headers = {"Origin": PUBLIC_ORIGIN}
     form = {"transaction": TRANSACTION, "csrf_token": "csrf-1", "token": "email-proof"}
     initial = client.post("/oauth2/social-signup/confirm", data=form, headers=headers)
-    assert initial.status_code == 200 and "가입 휴대전화 인증" in initial.text
+    assert initial.status_code == 200 and '<h1 id="auth-title">휴대전화 인증</h1>' in initial.text
+    assert "회원가입 마지막 단계" in initial.text and "인증번호 받기" in initial.text
     assert initial.headers["referrer-policy"] == "origin"
     path = "/oauth2/social-signup/phone"
     send = {**form, "action": "send", "value": "010-0000-0003"}
@@ -995,3 +1003,36 @@ def test_production_signup_starts_selected_provider_and_keeps_fantra_handoff() -
     assert client.get(
         "/oauth2/signup/naver", params=query | {"redirect_uri": "https://elsewhere.example.test/"}
     ).status_code == 400
+
+
+def test_phone_steps_show_one_step_with_countdowns_and_marked_code_errors() -> None:
+    from wiseacct_sso.api.oidc.app import _phone_section, _phone_steps
+
+    def hidden() -> str:
+        return '<input type="hidden" name="token" value="t">'
+
+    first = _phone_steps("/p", hidden, PhoneView(sends_sms=True), verify_label="확인")
+    assert 'autocomplete="tel"' in first and "one-time-code" not in first
+    assert "문자로 6자리 인증번호를 보냅니다." in first
+
+    pending = PhoneView(
+        pending="010-****-<b>", expires_at=1_000_300, resend_at=1_000_060, lab_code="123456"
+    )
+    page = _phone_steps(
+        "/p", hidden, pending, verify_label="확인", message="인증번호가 올바르지 않습니다.",
+        code_error=True, now=1_000_000,
+    )
+    assert "010-****-&lt;b&gt;" in page and "<b>" not in page
+    assert 'data-phone-expires="300"' in page and ">5:00 남음<" in page
+    assert 'data-phone-resend="60"' in page
+    assert 'aria-invalid="true" aria-describedby="phone-message"' in page
+    assert 'data-tone="error" role="alert" id="phone-message"' in page
+    assert "랩 수신함 <code>123456</code>" in page
+    assert page.count('name="action" value="send"') == 1  # folded under "번호 바꾸기"
+
+    sent = _phone_steps("/p", hidden, pending, verify_label="확인", message="오류", now=1_000_000)
+    assert "aria-invalid" not in sent
+
+    card = _phone_section("c", pending, now=1_000_000)
+    assert "인증하고 등록" in card and 'data-phone-resend="60"' in card
+    assert "등록된 번호가 없습니다." not in card

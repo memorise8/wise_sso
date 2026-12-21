@@ -120,3 +120,88 @@
 .account-phone-delete .account-form {
   margin-top: 10px;
 }
+
+.account-phone-step {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.account-phone-sent {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+}
+
+.account-phone-sent summary {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.account-phone-sent summary::-webkit-details-marker {
+  display: none;
+}
+
+.account-phone-change,
+.account-text-button {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.account-phone-sent[open] .account-form {
+  margin-top: 10px;
+}
+
+.account-phone-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.account-phone-timer {
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.account-phone-timer.expired {
+  color: var(--danger);
+}
+
+.account-card .account-text-button {
+  min-height: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.account-card .account-text-button:disabled {
+  color: var(--text-3);
+  cursor: not-allowed;
+}
+
+.account-phone-edit {
+  margin-top: 12px;
+}
+
+.account-phone-edit summary {
+  width: fit-content;
+  color: var(--accent-text);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.account-phone-edit .account-form {
+  margin-top: 10px;
+}
+
+.account-card input[aria-invalid="true"] {
+  border-color: var(--danger);
+}

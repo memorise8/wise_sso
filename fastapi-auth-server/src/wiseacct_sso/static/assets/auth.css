@@ -481,3 +481,112 @@ button:active,
     justify-content: flex-start;
   }
 }
+
+/* 휴대전화 인증: 번호 입력 → 인증번호 입력 */
+.step-label {
+  margin-bottom: var(--space-3);
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.field-hint {
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.5;
+}
+.field-hint code {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--text-primary);
+}
+.label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--space-3);
+}
+.sent-to {
+  margin-bottom: var(--space-4);
+  border-radius: 8px;
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-panel-strong);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.sent-to summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-3);
+  cursor: pointer;
+  list-style: none;
+}
+.sent-to summary::-webkit-details-marker {
+  display: none;
+}
+.sent-to strong {
+  font-variant-numeric: tabular-nums;
+}
+.sent-to-change {
+  flex: none;
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.sent-to[open] .auth-form {
+  margin-top: var(--space-4);
+}
+.sent-to + .field-hint {
+  margin: calc(-1 * var(--space-2)) 0 var(--space-4);
+}
+.code-input {
+  font-size: 22px;
+  letter-spacing: 0.4em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.timer {
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.timer.expired {
+  color: var(--status-error);
+}
+.text-button {
+  min-height: auto;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--accent-text);
+  font-size: 14px;
+  font-weight: 600;
+}
+.text-button:hover {
+  color: var(--accent-text-hover);
+}
+.text-button:disabled {
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+.auth-panel > .notice {
+  margin: 0 0 var(--space-4);
+}
+.auth-form .notice {
+  margin: 0;
+}
+input[aria-invalid="true"] {
+  border-color: var(--status-error);
+}
+.link-row.center {
+  justify-content: center;
+}
+.fine-print {
+  margin-top: var(--space-6);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}

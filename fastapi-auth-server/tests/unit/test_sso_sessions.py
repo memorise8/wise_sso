@@ -384,7 +384,7 @@ def test_lab_phone_notice_precedes_service_callback(verified: bool) -> None:
     if not verified:
         assert response.headers["location"] == "/oauth2/account#phone-notice"
         page = rig.client.get(response.headers["location"])
-        assert "<h1>휴대전화 인증</h1>" in page.text
+        assert '<h1 id="auth-title">휴대전화 번호 등록</h1>' in page.text
         assert "나중에 하기" in page.text
         assert "현재 로그인한 계정" not in page.text
         assert "로그인 방법 관리" not in page.text
