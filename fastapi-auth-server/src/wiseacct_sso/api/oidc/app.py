@@ -517,7 +517,7 @@ def build_oidc_app(
                     )
                 except OidcServiceError as error:
                     return _login_error_page(error.description, error.status_code)
-                return _social_signup_email_sent_page()
+                return _social_signup_email_sent_page(transaction, csrf, result.email)
             return _social_signup_page(transaction, csrf, email=result.email or "")
         response = RedirectResponse(result.redirect_url, status_code=303)
         _set_session_cookie(response, result)
@@ -537,7 +537,7 @@ def build_oidc_app(
             return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
         except OidcServiceError as error:
             return _login_error_page(error.description, error.status_code)
-        return _social_signup_email_sent_page()
+        return _social_signup_email_sent_page(transaction, csrf, email)
 
     @app.get("/oauth2/social-signup/confirm", include_in_schema=False)
     async def social_signup_confirmation_page(request: Request) -> Response:
@@ -1324,11 +1324,32 @@ async def _social_signup_form(
     return transaction, binding, csrf, _bounded(values[field], 512)
 
 
-def _social_signup_email_sent_page() -> HTMLResponse:
+def _social_signup_email_sent_page(transaction: str, csrf: str, email: str) -> HTMLResponse:
+    # Both forms post back to /oauth2/social-signup/email, which rate-limits sends
+    # and requires a same-origin Origin header; the middleware keeps this page on
+    # referrer-policy: origin so browsers do not send Origin: null.
+    hidden = (
+        f'<input type="hidden" name="transaction" value="{html.escape(transaction, quote=True)}">'
+        f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
+    )
+    action = 'method="post" action="/oauth2/social-signup/email"'
     return HTMLResponse(
         '<!doctype html><html lang="ko"><meta charset="utf-8">'
-        "<title>이메일 확인</title><h1>확인 메일을 보냈습니다</h1>"
-        "<p>가입을 시작한 브라우저에서 메일의 링크를 열어 주세요.</p></html>"
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<link rel="stylesheet" href="/assets/auth.css?v=20261126a">'
+        '<title>확인 메일을 보냈습니다</title><main class="auth-shell">'
+        '<section class="auth-panel"><h1>확인 메일을 보냈습니다</h1>'
+        f"<p><strong>{html.escape(email)}</strong>(으)로 확인 메일을 보냈습니다. "
+        "가입을 시작한 이 브라우저에서 메일의 링크를 열어 주세요.</p>"
+        f'<form class="auth-form" {action}>{hidden}'
+        f'<input type="hidden" name="email" value="{html.escape(email, quote=True)}">'
+        '<button type="submit">메일이 오지 않았다면 다시 보내기</button></form>'
+        f'<form class="auth-form" {action}>{hidden}'
+        '<label>다른 이메일로 받기 <input type="email" name="email" required '
+        'autocomplete="email"></label>'
+        '<button type="submit">이 주소로 보내기</button></form>'
+        "</section></main></html>",
+        headers={"referrer-policy": "origin"},
     )
 
 
