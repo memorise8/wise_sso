@@ -142,3 +142,29 @@ def test_portal_entry_url_must_be_https(synthetic_settings: Settings, value: str
         Settings.model_validate(
             {**synthetic_settings.model_dump(by_alias=True), "PORTAL_ENTRY_URL": value}
         )
+
+
+def test_production_signup_shows_configured_social_buttons(synthetic_settings: Settings) -> None:
+    settings = synthetic_settings.model_copy(update={
+        "phone_signup_required": True,
+        "oidc_public_origin": "https://auth.wiseaccounting.co.kr",
+        "oidc_naver_redirect_uri": "https://auth.wiseaccounting.co.kr/oauth2/providers/naver/callback",
+        "oidc_kakao_redirect_uri": "https://auth.wiseaccounting.co.kr/oauth2/providers/kakao/callback",
+        "oidc_google_redirect_uri": None,
+    })
+    app = FastAPI()
+    app.include_router(build_system_router(
+        settings=settings,
+        readiness_check=lambda: True,
+        static_root=ROOT / "src/wiseacct_sso/static",
+        on_readiness_error=lambda _: None,
+    ))
+    with TestClient(app) as client:
+        page = client.get("/signup", params={
+            "client_id": "temis", "redirect_uri": "https://fantra.co.kr/auth/callback",
+        })
+        assert page.status_code == 200
+        assert 'href="/oauth2/signup/naver"' in page.text
+        assert 'href="/oauth2/signup/kakao"' in page.text
+        assert 'href="/oauth2/signup/google"' not in page.text
+        assert "FANTRA에서 소셜 계정으로 가입" not in page.text

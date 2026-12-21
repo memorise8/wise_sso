@@ -95,6 +95,10 @@ class SocialSignupConflict(Exception):
     """Account state changed while resolving a confirmed signup."""
 
 
+class SocialProviderAlreadyLinked(Exception):
+    """A different identity from this provider is already linked to the account."""
+
+
 class OidcIdentityStore:
     """Read OIDC identities without creating or linking accounts."""
 
@@ -215,6 +219,8 @@ class OidcIdentityStore:
             or (user.account_expires_at is not None and user.account_expires_at <= now)
         ):
             return None
+        if profile.provider in await self.social_providers(connection, user.id):
+            raise SocialProviderAlreadyLinked()
         await connection.execute(
             insert(SocialAccount).values(
                 id=application_uuid(),
@@ -247,6 +253,28 @@ class OidcIdentityStore:
             select(SocialAccount.c.id).where(SocialAccount.c.userId == user_id).limit(2)
         )
         return user if password.scalar_one_or_none() is None and len(socials.all()) == 1 else None
+
+    async def has_other_social_identity_for_email(
+        self,
+        connection: AsyncConnection,
+        *,
+        email: str,
+        provider: str,
+        provider_user_id: str,
+    ) -> bool:
+        matched = (
+            await connection.execute(
+                select(SocialAccount.c.id)
+                .join(User, User.c.id == SocialAccount.c.userId)
+                .where(
+                    User.c.email == email,
+                    SocialAccount.c.provider == provider,
+                    SocialAccount.c.providerUserId != provider_user_id,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return matched is not None
 
     async def social_providers(self, connection: AsyncConnection, user_id: str) -> tuple[str, ...]:
         rows = await connection.execute(

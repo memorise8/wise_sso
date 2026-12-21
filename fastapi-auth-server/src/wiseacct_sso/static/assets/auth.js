@@ -279,6 +279,19 @@ const startOAuthLogin = async (provider) => {
 };
 
 rememberHandoff();
+for (const link of document.querySelectorAll("a[href^='/oauth2/signup/']")) {
+  const handoff = parseHandoffFromUrl();
+  if (handoff?.clientId === "temis" && handoff.state &&
+      handoff.redirectUri === "https://fantra.co.kr/auth/callback") {
+    const destination = new URL(link.href);
+    destination.searchParams.set("client_id", handoff.clientId);
+    destination.searchParams.set("redirect_uri", handoff.redirectUri);
+    destination.searchParams.set("state", handoff.state);
+    destination.searchParams.set("code_challenge", handoff.codeChallenge);
+    destination.searchParams.set("code_challenge_method", handoff.codeChallengeMethod);
+    link.href = destination.toString();
+  }
+}
 const socialClientId = readSignupHandoff()?.clientId ?? relyingClient.clientId;
 for (const link of document.querySelectorAll(
   "a[href='/auth/google'], a[href='/auth/naver'], a[href='/auth/kakao']"
@@ -336,11 +349,14 @@ document.querySelector("[data-form='signup']")?.addEventListener("submit", (even
       name: values.name
     });
     const handoff = readSignupHandoff();
-    await submitJson("/auth/email-verification/request", {
+    const verification = await submitJson("/auth/email-verification/request", {
       email: values.email,
       ...(handoff ?? {})
     });
-    setNotice("success", "가입 요청을 받았습니다. 이메일 인증 링크를 확인하세요.");
+    const message = verification?.mailSent === true
+      ? "인증 메일을 보냈습니다. 이메일의 확인 링크를 열어 주세요."
+      : "이 주소로 가입을 계속할 수 있으면 인증 메일을 보냅니다. 이미 가입했다면 로그인해 주세요.";
+    setNotice("success", message);
   });
 });
 

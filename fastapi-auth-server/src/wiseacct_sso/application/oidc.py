@@ -15,9 +15,11 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 import structlog
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from wiseacct_sso.application.phone_verification import PhoneVerification, PhoneView
 from wiseacct_sso.domain.auth import PasswordAuthFailure, PasswordAuthReason, normalize_email
 from wiseacct_sso.domain.external_accounts import is_expired
 from wiseacct_sso.domain.oauth import OAuthProfile, OAuthProvider
@@ -30,6 +32,7 @@ from wiseacct_sso.domain.oidc import (
     verify_pkce,
 )
 from wiseacct_sso.domain.users import Role
+from wiseacct_sso.infrastructure.auth_state import AuthHandoffCreateInput, AuthHandoffStore
 from wiseacct_sso.infrastructure.mail import MailService
 from wiseacct_sso.infrastructure.oauth_providers import (
     OAuthProviderClient,
@@ -74,11 +77,13 @@ from wiseacct_sso.persistence.admin_user_detail import (
     read_user_sessions,
 )
 from wiseacct_sso.persistence.database import Database, database_only_transaction
+from wiseacct_sso.persistence.models import CustomerPhone
 from wiseacct_sso.persistence.models import UserStatus as PersistenceUserStatus
 from wiseacct_sso.persistence.models import utc_now_ms
 from wiseacct_sso.persistence.oidc import (
     OidcIdentityStore,
     OidcUserRecord,
+    SocialProviderAlreadyLinked,
     SocialSignupConflict,
     iter_admin_access_users,
 )
@@ -164,8 +169,8 @@ class TokenResponse:
 @dataclass(frozen=True, slots=True)
 class UserInfo:
     sub: str
-    email: str
-    email_verified: Literal[True]
+    email: str | None
+    email_verified: bool
     name: str | None
     groups: tuple[str, ...]
     account_type: str | None = None
@@ -173,6 +178,10 @@ class UserInfo:
 
 
 ADMIN_AUTH_MAX_AGE_SECONDS = 15 * 60
+FANTRA_HOME = "https://fantra.co.kr/"
+FANTRA_CALLBACK = "https://fantra.co.kr/auth/callback"
+ACCOUNT_BROWSER_CLIENT = "wise-sso-account"
+ACCOUNT_BROWSER_DESTINATION = "/oauth2/account"
 ADMIN_BROWSER_CLIENT = "wise-sso-admin"
 
 
@@ -207,6 +216,16 @@ class OidcServiceError(Exception):
         self.www_authenticate = www_authenticate
 
 
+@dataclass(frozen=True, slots=True)
+class AccountOverview:
+    csrf: str = field(repr=False)
+    providers: tuple[str, ...]
+    welcome: bool
+    name: str | None = field(repr=False)
+    email: str | None = field(repr=False)
+    phone_notice: bool = False
+
+
 class OidcService:
     """OIDC provider service with explicitly enabled customer signup."""
 
@@ -227,6 +246,8 @@ class OidcService:
         redis: RedisProvider | None = None,
         signup_mail: MailService | None = None,
         signup_origin: str | None = None,
+        phone_verification: PhoneVerification | None = None,
+        signup_phone_required: bool = False,
         client_rate_limit_window_seconds: int = 60,
         client_rate_limit_max_requests: int = 20,
         access_token_ttl_seconds: int = 300,
@@ -251,6 +272,8 @@ class OidcService:
         self._redis = redis
         self._signup_mail = signup_mail
         self._signup_origin = signup_origin
+        self._phone_verification = phone_verification
+        self._signup_phone_required = signup_phone_required
         self._client_rate_limit_window_seconds = client_rate_limit_window_seconds
         self._client_rate_limit_max_requests = client_rate_limit_max_requests
         self._access_token_ttl_seconds = access_token_ttl_seconds
@@ -322,7 +345,7 @@ class OidcService:
                 code_challenge_method="S256" if request.code_challenge is not None else None,
                 browser_binding_hash="",
                 csrf_hash="",
-                expires_at_epoch_ms=self._clock_ms() + 60_000,
+                expires_at_epoch_ms=self._clock_ms() + 300_000,
             )
             try:
                 return await self._complete_authorization(
@@ -331,6 +354,7 @@ class OidcService:
                     context,
                     login_method="sso",
                     existing_session=session,
+                    show_phone_notice=request.prompt != "none",
                 )
             except OidcServiceError as error:
                 if error.error != "login_required":
@@ -455,6 +479,57 @@ class OidcService:
         if credential is None:
             raise RuntimeError("successful OIDC authentication lost its credential")
         return credential
+
+    async def browser_signup_start(
+        self, *, state: str | None = None, code_challenge: str | None = None
+    ) -> AuthorizationStart:
+        client = next(
+            (client for client in self._clients.clients
+             if client.allow_social_signup and FANTRA_CALLBACK in client.redirect_uris),
+            None,
+        )
+        if not self._signup_phone_required or client is None:
+            raise OidcServiceError("invalid_request", "소셜 가입을 사용할 수 없습니다.", status_code=404)
+        try:
+            validate_pkce_request(
+                code_challenge, "S256" if code_challenge is not None else None,
+                required=state is not None,
+            )
+        except ValueError as error:
+            raise OidcServiceError("invalid_request", "가입 요청을 확인할 수 없습니다.") from error
+        csrf, binding = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        transaction = await self._transactions.create(
+            OidcAuthorizationTransactionCreateInput(
+                client_id=client.client_id,
+                redirect_uri=FANTRA_CALLBACK if code_challenge is not None else FANTRA_HOME,
+                scopes=("openid",),
+                state=state,
+                nonce=None,
+                code_challenge=code_challenge,
+                code_challenge_method="S256" if code_challenge is not None else None,
+                browser_binding=binding,
+                csrf_token=csrf,
+                browser_signup=True,
+            )
+        )
+        return AuthorizationStart(transaction, csrf, binding)
+
+    async def account_login_start(self) -> AuthorizationStart:
+        csrf, binding = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        transaction = await self._transactions.create(
+            OidcAuthorizationTransactionCreateInput(
+                client_id=ACCOUNT_BROWSER_CLIENT,
+                redirect_uri=ACCOUNT_BROWSER_DESTINATION,
+                scopes=("openid",),
+                state=None,
+                nonce=None,
+                code_challenge=None,
+                code_challenge_method=None,
+                browser_binding=binding,
+                csrf_token=csrf,
+            )
+        )
+        return AuthorizationStart(transaction, csrf, binding)
 
     async def admin_login_start(self, redirect_uri: str) -> AuthorizationStart:
         csrf, binding = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -703,12 +778,18 @@ class OidcService:
             )
         signup_enabled = (
             not transaction.admin_browser
+            and transaction.client_id != ACCOUNT_BROWSER_CLIENT
             and self._client(transaction.client_id).allow_social_signup
             and self._redis is not None
             and self._signup_mail is not None
         )
         needs_email = user_id is None
-        if signup_enabled and user_id is not None:
+        if (
+            signup_enabled
+            and user_id is not None
+            and not transaction.browser_signup
+            and transaction.client_id != "fantra-oidc"
+        ):
             async with self._database().connection() as connection:
                 needs_email = (
                     await self._identities.can_verify_social_email(
@@ -803,6 +884,50 @@ class OidcService:
             to=email, verification_url=f"{self._signup_origin}/oauth2/social-signup/confirm?{query}"
         )
 
+    async def social_signup_phone(
+        self,
+        *,
+        transaction_id: str,
+        browser_binding: str,
+        csrf_token: str,
+        token: str,
+        context: OidcRequestContext,
+        request_id: str | None = None,
+        number: str | None = None,
+    ) -> PhoneView:
+        _, profile = await self._signup_profile(transaction_id, browser_binding, csrf_token)
+        phone = self._phone_verification
+        if not self._signup_phone_required or self._redis is None or phone is None:
+            raise OidcServiceError("invalid_request", "가입 문자 인증을 사용할 수 없습니다.")
+        redis = self._redis()
+        email = await OidcSocialEmailProofStore(redis).peek(
+            token, signup_id=transaction_id, browser_binding=browser_binding
+        )
+        if email is None:
+            raise OidcServiceError("invalid_request", "이메일 인증 요청이 만료되었습니다.")
+        async with self._database().connection() as connection:
+            already_linked = await self._identities.has_other_social_identity_for_email(
+                connection, email=email, provider=profile.provider,
+                provider_user_id=profile.provider_user_id,
+            )
+        if already_linked:
+            raise self._social_provider_already_linked(profile.provider)
+        key = f"signup:{transaction_id}"
+        if request_id is not None:
+            await phone.issue(
+                redis, key, token, context.ip_address or "unknown", request_id, number
+            )
+        return await phone.pending_view(redis, key, token)
+
+    @staticmethod
+    def _social_provider_already_linked(provider: str) -> OidcServiceError:
+        name = {"kakao": "카카오", "naver": "네이버", "google": "Google"}[provider]
+        return OidcServiceError(
+            "social_provider_already_linked",
+            f"이 계정에는 이미 다른 {name} 계정이 연결돼 있습니다. 기존 로그인 방법으로 로그인해 주세요.",
+            status_code=409,
+        )
+
     async def confirm_social_signup(
         self,
         *,
@@ -811,12 +936,30 @@ class OidcService:
         csrf_token: str,
         token: str,
         context: OidcRequestContext,
-    ) -> AuthorizationResult:
+        phone_code: str | None = None,
+    ) -> AuthorizationResult | PhoneView:
         transaction, profile = await self._signup_profile(
             transaction_id, browser_binding, csrf_token
         )
         if self._redis is None:
             raise OidcServiceError("temporarily_unavailable", "Signup unavailable", status_code=503)
+        phone = self._phone_verification
+        verified_number = None
+        if self._signup_phone_required:
+            view = await self.social_signup_phone(
+                transaction_id=transaction_id,
+                browser_binding=browser_binding,
+                csrf_token=csrf_token,
+                token=token,
+                context=context,
+            )
+            if phone_code is None:
+                return view
+            if phone is None:
+                raise RuntimeError("Signup phone verification is unavailable")
+            verified_number = await phone.consume_verified(
+                self._redis(), f"signup:{transaction_id}", token, phone_code
+            )
         email = await OidcSocialEmailProofStore(self._redis()).consume(
             token,
             signup_id=transaction_id,
@@ -845,6 +988,10 @@ class OidcService:
                     email=email,
                     now=utc_now_ms(),
                 )
+                if enrollment and enrollment[1] and verified_number is not None and phone:
+                    await phone.save_verified(connection, enrollment[0], verified_number)
+        except SocialProviderAlreadyLinked:
+            raise self._social_provider_already_linked(profile.provider) from None
         except (IntegrityError, SocialSignupConflict):
             raise OidcServiceError("invalid_request", "가입 요청을 다시 시작해 주세요.") from None
         if enrollment is None:
@@ -977,7 +1124,7 @@ class OidcService:
                     id_token = self._id_tokens.issue(
                         OidcIdTokenIdentity(
                             user_id=identity.user_id,
-                            email=identity.email,
+                            email=identity.email if identity.email_verified else None,
                             email_verified=identity.email_verified,
                             name=identity.name,
                             groups=groups,
@@ -1041,8 +1188,8 @@ class OidcService:
                 )
             return UserInfo(
                 sub=identity.user_id,
-                email=identity.email,
-                email_verified=True,
+                email=identity.email if identity.email_verified else None,
+                email_verified=identity.email_verified,
                 name=identity.name,
                 groups=project_groups(identity, client),
                 account_type=identity.account_type,
@@ -1060,10 +1207,13 @@ class OidcService:
         provider: str | None = None,
         existing_session: SsoSession | None = None,
         verified_password_hash: str | None = None,
+        show_phone_notice: bool = True,
     ) -> AuthorizationResult:
-        client = self._client(transaction.client_id)
+        account_login = transaction.client_id == ACCOUNT_BROWSER_CLIENT
+        client = None if account_login else self._client(transaction.client_id)
         prepared_code: str | None = None
         prepared_session: str | None = None
+        browser_redirect: str | None = None
         auth_time = (
             existing_session.auth_time if existing_session is not None else self._clock_ms() // 1000
         )
@@ -1093,14 +1243,36 @@ class OidcService:
                         raise OidcServiceError(
                             "login_required", "Credentials changed; authenticate again"
                         )
-                identity, denial = self._eligible_identity(user, client)
-                if identity is None:
+                if client is None:
+                    denial = self._login_denial(user)
+                    if (
+                        denial is None
+                        and login_method == "oauth"
+                        and self._admin_reader_eligible(user)
+                    ):
+                        raise OidcServiceError(
+                            "access_denied", "관리자 계정은 이메일과 비밀번호로 로그인해 주세요.",
+                            status_code=403,
+                        )
+                else:
+                    _, denial = self._eligible_identity(
+                        user,
+                        client,
+                        allow_unverified_email=(
+                            transaction.browser_signup
+                            and login_method == "oauth"
+                            and provider is not None
+                            and user is not None
+                            and user.user_type == "CUSTOMER"
+                        ),
+                    )
+                if denial is not None:
                     await self._create_audit(
                         connection,
                         event_type="oidc_authorize",
                         outcome="failure",
                         user_id=user_id,
-                        client_id=client.client_id,
+                        client_id=transaction.client_id,
                         reason_code=denial,
                         context=context,
                         provider=provider,
@@ -1110,47 +1282,111 @@ class OidcService:
                         await self._password_store.mark_login_success(
                             connection, user_id=user_id, updated_at=utc_now_ms()
                         )
-                    prepared_code = await self._codes.create(
-                        OidcAuthorizationCodeCreateInput(
-                            client_id=client.client_id,
-                            redirect_uri=transaction.redirect_uri,
-                            user_id=user_id,
-                            scopes=transaction.scopes,
-                            nonce=transaction.nonce,
-                            code_challenge=transaction.code_challenge,
-                            code_challenge_method=transaction.code_challenge_method,
-                            auth_time=auth_time,
-                            session_version=user.session_version if user is not None else None,
-                        )
-                    )
                     if self._sessions is not None and existing_session is None:
                         if user is None:
                             raise RuntimeError("Missing authenticated user")
                         prepared_session = await self._sessions.create(
                             user.id, user.session_version, auth_time
                         )
+                    notice_token = context.session_token if existing_session else prepared_session
+                    if (
+                        show_phone_notice
+                        and notice_token is not None
+                        and self._signup_phone_required
+                        and client is not None
+                        and client.allow_social_signup
+                        and user is not None
+                        and user.user_type == "CUSTOMER"
+                        and self._clock_ms() // 1000 - auth_time < 300
+                        and self._redis is not None
+                    ):
+                        ttl = (transaction.expires_at_epoch_ms - self._clock_ms()) // 1000
+                        if ttl > 0 and await connection.scalar(
+                            select(CustomerPhone.c.verifiedAt).where(
+                                CustomerPhone.c.userId == user_id
+                            )
+                        ) is None:
+                            saved = await self._redis().set_if_absent(
+                                self._account_phone_notice_key(notice_token),
+                                json.dumps([asdict(transaction), login_method, provider]).encode(),
+                                min(ttl, 300),
+                            )
+                            if saved:
+                                if prepared_session is not None and self._sessions is not None:
+                                    await self._sessions.revoke(context.session_token)
+                                return AuthorizationResult(
+                                    "/oauth2/account#phone-notice",
+                                    prepared_session,
+                                    SSO_SESSION_TTL_SECONDS if prepared_session is not None else 0,
+                                )
+                    if client is not None and not transaction.browser_signup:
+                        prepared_code = await self._codes.create(
+                            OidcAuthorizationCodeCreateInput(
+                                client_id=transaction.client_id,
+                                redirect_uri=transaction.redirect_uri,
+                                user_id=user_id,
+                                scopes=transaction.scopes,
+                                nonce=transaction.nonce,
+                                code_challenge=transaction.code_challenge,
+                                code_challenge_method=transaction.code_challenge_method,
+                                auth_time=auth_time,
+                                session_version=user.session_version if user is not None else None,
+                            )
+                        )
                     await self._create_audit(
                         connection,
                         event_type="oidc_authorize",
                         outcome="success",
                         user_id=user_id,
-                        client_id=client.client_id,
+                        client_id=transaction.client_id,
                         reason_code=None,
                         context=context,
                         provider=provider,
                         details={"loginMethod": login_method},
                     )
+                    if transaction.browser_signup:
+                        browser_redirect = FANTRA_HOME
+                        if transaction.code_challenge is not None:
+                            if self._redis is None or transaction.redirect_uri != FANTRA_CALLBACK:
+                                raise RuntimeError("Invalid FANTRA signup handoff")
+                            handoff = await AuthHandoffStore(self._redis()).create(
+                                AuthHandoffCreateInput(
+                                    client_id="temis",
+                                    audience="temis",
+                                    redirect_uri=FANTRA_CALLBACK,
+                                    user_id=user_id,
+                                    login_method="oauth",
+                                    code_challenge=transaction.code_challenge,
+                                    code_challenge_method="S256",
+                                    state=transaction.state,
+                                )
+                            )
+                            browser_redirect = _url_with_query(
+                                FANTRA_CALLBACK, code=handoff,
+                                **({"state": transaction.state} if transaction.state else {}),
+                            )
                     if prepared_session is not None and self._sessions is not None:
                         await self._sessions.revoke(context.session_token)
         except Exception:
             if prepared_code is not None:
-                await self._best_effort_consume_code(prepared_code, client.client_id)
+                await self._best_effort_consume_code(prepared_code, transaction.client_id)
             if prepared_session is not None and self._sessions is not None:
                 try:
                     await self._sessions.revoke(prepared_session)
                 except Exception as error:
                     self._report_cleanup_failure("revoke_sso_session", error)
             raise
+        if browser_redirect is not None:
+            return AuthorizationResult(
+                browser_redirect, session_token=prepared_session,
+                session_max_age=SSO_SESSION_TTL_SECONDS if prepared_session is not None else 0,
+            )
+        if account_login and prepared_session is not None:
+            return AuthorizationResult(
+                ACCOUNT_BROWSER_DESTINATION,
+                session_token=prepared_session,
+                session_max_age=SSO_SESSION_TTL_SECONDS,
+            )
         if prepared_code is None:
             raise OidcServiceError("access_denied", "Account is not eligible", status_code=403)
         return AuthorizationResult(
@@ -1180,23 +1416,77 @@ class OidcService:
         return session
 
     async def _account_user(
-        self, connection: AsyncConnection, session: SsoSession
+        self, connection: AsyncConnection, session: SsoSession, *, phone_notice: bool = False
     ) -> OidcUserRecord:
         user = await self._identities.lock_user(connection, user_id=session.user_id)
         if (
             user is None
             or user.status != PersistenceUserStatus.ACTIVE
-            or not user.email_verified
-            or not user.email
+            or (
+                (not user.email_verified or not user.email)
+                and not (phone_notice and user.user_type == "CUSTOMER")
+            )
             or user.session_version != session.version
             or is_expired(user.account_expires_at, utc_now_ms())
         ):
             raise OidcServiceError("login_required", "계정 세션이 만료되었습니다.", status_code=401)
         return user
 
+    @property
+    def phone_verification_enabled(self) -> bool:
+        return self._phone_verification is not None
+
+    async def account_phone(
+        self,
+        token: str | None,
+        *,
+        csrf: str | None = None,
+        action: str | None = None,
+        value: str = "",
+        request_id: str = "",
+        address: str = "",
+    ) -> tuple[str, PhoneView]:
+        phone = self._phone_verification
+        if phone is None or self._redis is None:
+            raise OidcServiceError(
+                "invalid_request", "휴대전화 인증을 사용할 수 없습니다.", status_code=404
+            )
+        if token is None:
+            raise OidcServiceError(
+                "login_required", "서비스에서 먼저 로그인해 주세요.", status_code=401
+            )
+        session = await self._account_session(token, csrf, mutation=action is not None)
+        phone_notice = await self._has_account_phone_notice(token)
+        async with self._database().engine.begin() as connection:
+            user = await self._account_user(connection, session, phone_notice=phone_notice)
+            if user.user_type != "CUSTOMER" and not self._admin_eligible(user):
+                raise OidcServiceError(
+                    "access_denied",
+                    "고객 또는 관리자 계정에서 사용할 수 있습니다.",
+                    status_code=403,
+                )
+            redis = self._redis()
+            if action in {"send", "resend"}:
+                await phone.issue(
+                    redis, user.id, token, address, request_id, value if action == "send" else None
+                )
+            elif action == "verify":
+                await phone.verify(connection, redis, user.id, token, value)
+            elif action == "remove":
+                await phone.remove(connection, redis, user.id)
+            view = (
+                await phone.view(connection, redis, user.id, token)
+                if action is None else PhoneView()
+            )
+            return session.csrf, view
+
     @staticmethod
     def _account_welcome_key(token: str) -> bytes:
         return b"wiseacct:oidc:signup-welcome:" + oidc_secret_digest(token).encode()
+
+    @staticmethod
+    def _account_phone_notice_key(token: str) -> bytes:
+        return b"wiseacct:oidc:phone-notice:" + oidc_secret_digest(token).encode()
 
     async def _has_account_welcome(self, token: str | None) -> bool:
         return (
@@ -1205,12 +1495,27 @@ class OidcService:
             and await self._redis().get_raw(self._account_welcome_key(token)) is not None
         )
 
-    async def account_social_methods(self, token: str | None) -> tuple[str, tuple[str, ...], bool]:
+    async def _has_account_phone_notice(self, token: str | None) -> bool:
+        return (
+            token is not None
+            and self._redis is not None
+            and await self._redis().get_raw(self._account_phone_notice_key(token)) is not None
+        )
+
+    async def account_social_methods(self, token: str | None) -> AccountOverview:
         session = await self._account_session(token)
+        phone_notice = await self._has_account_phone_notice(token)
         async with self._database().engine.begin() as connection:
-            user = await self._account_user(connection, session)
+            user = await self._account_user(connection, session, phone_notice=phone_notice)
             providers = await self._identities.social_providers(connection, user.id)
-        return session.csrf, providers, await self._has_account_welcome(token)
+        return AccountOverview(
+            csrf=session.csrf,
+            providers=providers,
+            welcome=await self._has_account_welcome(token),
+            name=user.name,
+            email=user.email,
+            phone_notice=phone_notice,
+        )
 
     async def continue_social_signup(
         self, token: str | None, csrf: str, context: OidcRequestContext
@@ -1218,10 +1523,15 @@ class OidcService:
         session = await self._account_session(token, csrf, mutation=True)
         if token is None or self._redis is None:
             raise OidcServiceError("invalid_request", "가입 요청이 만료됐습니다.")
-        raw = await self._redis().consume(self._account_welcome_key(token))
-        if raw is None:
-            raise OidcServiceError("invalid_request", "가입 요청이 만료됐습니다.")
-        values, provider = json.loads(raw)
+        raw = await self._redis().consume(self._account_phone_notice_key(token))
+        if raw is not None:
+            values, login_method, provider = json.loads(raw)
+        else:
+            raw = await self._redis().consume(self._account_welcome_key(token))
+            if raw is None:
+                raise OidcServiceError("invalid_request", "로그인 요청이 만료됐습니다.")
+            values, provider = json.loads(raw)
+            login_method = "oauth"
         values["scopes"] = tuple(values["scopes"])
         transaction = OidcAuthorizationTransaction(**values)
         if (
@@ -1233,9 +1543,10 @@ class OidcService:
             session.user_id,
             transaction,
             context,
-            login_method="oauth",
+            login_method=login_method,
             provider=provider,
             existing_session=session,
+            show_phone_notice=False,
         )
 
     @staticmethod
@@ -1584,16 +1895,36 @@ class OidcService:
             result[user_id] = entries
         return {"users": result}
 
-    def _eligible_identity(
-        self, user: OidcUserRecord | None, client: OidcClientPolicy
-    ) -> tuple[OidcIdentity | None, str | None]:
+    def _login_denial(
+        self, user: OidcUserRecord | None, *, allow_unverified_email: bool = False
+    ) -> str | None:
         if user is None or user.status is not PersistenceUserStatus.ACTIVE:
-            return None, "OIDC_USER_INACTIVE"
+            return "OIDC_USER_INACTIVE"
         now = datetime.fromtimestamp(self._clock_ms() / 1000, UTC).replace(tzinfo=None)
         if is_expired(user.account_expires_at, now):
-            return None, "OIDC_ACCOUNT_EXPIRED"
-        if not user.email or not user.email_verified:
-            return None, "OIDC_EMAIL_UNVERIFIED"
+            return "OIDC_ACCOUNT_EXPIRED"
+        if not allow_unverified_email and (not user.email or not user.email_verified):
+            return "OIDC_EMAIL_UNVERIFIED"
+        return None
+
+    def _eligible_identity(
+        self,
+        user: OidcUserRecord | None,
+        client: OidcClientPolicy,
+        *,
+        allow_unverified_email: bool = False,
+    ) -> tuple[OidcIdentity | None, str | None]:
+        fantra_customer = (
+            client.client_id == "fantra-oidc"
+            and FANTRA_CALLBACK in client.redirect_uris
+            and user is not None
+            and user.user_type == "CUSTOMER"
+        )
+        denial = self._login_denial(
+            user, allow_unverified_email=allow_unverified_email or fantra_customer
+        )
+        if denial is not None or user is None:
+            return None, denial or "OIDC_EMAIL_UNVERIFIED"
         if (
             client.allowed_user_types is not None
             and (user.user_type or "UNCLASSIFIED") not in client.allowed_user_types
@@ -1601,8 +1932,8 @@ class OidcService:
             return None, "OIDC_USER_TYPE_DENIED"
         identity = OidcIdentity(
             user_id=user.id,
-            email=user.email,
-            email_verified=True,
+            email=user.email or "",
+            email_verified=user.email_verified,
             name=user.name,
             roles=tuple(Role(role.service_key, role.name) for role in user.roles),
             account_type=user.user_type.lower() if user.user_type else None,
@@ -1621,7 +1952,7 @@ class OidcService:
         return identity, None
 
     def _client(self, client_id: str) -> OidcClientPolicy:
-        client = self._clients.get(client_id)
+        client = None if client_id == ACCOUNT_BROWSER_CLIENT else self._clients.get(client_id)
         if client is None:
             raise OidcServiceError("invalid_request", "Unknown client")
         return client

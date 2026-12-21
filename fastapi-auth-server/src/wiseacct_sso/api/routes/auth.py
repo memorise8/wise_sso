@@ -438,10 +438,15 @@ def build_auth_router() -> APIRouter:
                 code_challenge_method=body.code_challenge_method,
             )
         try:
-            await services.request_email_verification(body.email, audit_context(request), handoff)
+            result = await services.request_email_verification(
+                body.email, audit_context(request), handoff
+            )
         except DomainError as error:
             _raise_public(error)
-        return ExpressJsonResponse(status_code=202, content={"status": "accepted"})
+        content: dict[str, str | bool] = {"status": "accepted"}
+        if result is not None and result.mail_sent:
+            content["mailSent"] = True
+        return ExpressJsonResponse(status_code=202, content=content)
 
     @router.post("/email-verification/confirm")
     async def confirm_email_verification(
