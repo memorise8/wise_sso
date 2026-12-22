@@ -4,7 +4,16 @@ set -euo pipefail
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly FASTAPI_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 readonly REPO_DIR="$(cd -- "${FASTAPI_DIR}/.." && pwd)"
-readonly PYTHON="${FASTAPI_DIR}/.venv/bin/python"
+# Run this checkout's code: the interpreter may come from another worktree's venv
+# (an editable install of that worktree), so PYTHONPATH below pins ${FASTAPI_DIR}/src.
+readonly MAIN_WORKTREE_DIR="$(cd -- "$(git -C "${REPO_DIR}" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)"
+if [[ -n "${WISEACCT_OIDC_PYTHON:-}" ]]; then
+  readonly PYTHON="${WISEACCT_OIDC_PYTHON}"
+elif [[ -x "${FASTAPI_DIR}/.venv/bin/python" ]]; then
+  readonly PYTHON="${FASTAPI_DIR}/.venv/bin/python"
+else
+  readonly PYTHON="${MAIN_WORKTREE_DIR}/fastapi-auth-server/.venv/bin/python"
+fi
 readonly RUN_ID="$(date -u +%Y%m%d%H%M%S)_$$_${RANDOM}"
 readonly SAFE_RUN_ID="${RUN_ID//[^A-Za-z0-9_]/_}"
 readonly LABEL="wiseacct.oidc.integration.run=${SAFE_RUN_ID}"
@@ -23,10 +32,17 @@ fi
 
 command -v docker >/dev/null
 test -x "${PYTHON}"
+tested_package="$(cd / && env -i PATH="${PATH}" PYTHONPATH="${FASTAPI_DIR}/src" \
+  "${PYTHON}" -c 'import wiseacct_sso; print(wiseacct_sso.__file__)')"
+if [[ "${tested_package}" != "${FASTAPI_DIR}/src/wiseacct_sso/__init__.py" ]]; then
+  echo "Interpreter would test ${tested_package}, not this checkout" >&2
+  exit 3
+fi
+echo "Testing code from ${FASTAPI_DIR}/src"
 docker image inspect postgres:17-alpine >/dev/null
 docker image inspect redis:7-alpine >/dev/null
 
-readonly GIT_COMMON_DIR="$(git -C "${REPO_DIR}" rev-parse --git-common-dir)"
+readonly GIT_COMMON_DIR="$(git -C "${REPO_DIR}" rev-parse --path-format=absolute --git-common-dir)"
 exec 8>"${GIT_COMMON_DIR}/wiseacct-oidc-integration.lock"
 if ! flock --nonblock 8; then
   echo "Another guarded OIDC integration run owns the repository lock" >&2
@@ -131,6 +147,7 @@ fi
 cd "${FASTAPI_DIR}"
 env -i \
   PATH="${PATH}" \
+  PYTHONPATH="${FASTAPI_DIR}/src" \
   WISEACCT_OIDC_RUNTIME_INTEGRATION=1 \
   WISEACCT_OIDC_RUNTIME_DATABASE_URL="postgresql+asyncpg://${RUNTIME_USER}:${RUNTIME_PASSWORD}@127.0.0.1:${PG_PORT}/${DATABASE_NAME}" \
   WISEACCT_OIDC_RUNTIME_REDIS_URL="redis://127.0.0.1:${REDIS_PORT}/15" \
