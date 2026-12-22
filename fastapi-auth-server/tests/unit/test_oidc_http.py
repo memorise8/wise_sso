@@ -1068,3 +1068,10 @@ def test_phone_steps_show_one_step_with_countdowns_and_marked_code_errors() -> N
     card = _phone_section("c", pending, now=1_000_000)
     assert "인증하고 등록" in card and 'data-phone-resend="60"' in card
     assert "등록된 번호가 없습니다." not in card
+
+    registered = PhoneView(registered="010-****-0003", verified_at=datetime.now(UTC))
+    required = _phone_section("c", registered, phone_required=True)
+    assert "휴대전화 번호는 필수입니다" in required
+    assert "번호 변경" in required
+    assert 'value="remove"' not in required
+    assert 'value="remove"' in _phone_section("c", registered)

@@ -63,3 +63,31 @@ async def test_complete_phone_link_checks_account_browser_and_current_phone(
         assert service._identities.link_social_provider.await_args.kwargs["user_id"] == "owner"
     else:
         service._identities.link_social_provider.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("required", "user_type", "allowed"),
+    [(True, "CUSTOMER", False), (False, "CUSTOMER", True), (True, "EMPLOYEE", True)],
+)
+async def test_required_customer_phone_cannot_be_removed(required, user_type, allowed) -> None:
+    from wiseacct_sso.application.oidc import OidcServiceError
+
+    service = object.__new__(OidcService)
+    service._signup_phone_required = required
+    service._phone_verification = Mock(remove=AsyncMock())
+    service._redis = Mock()
+    service._account_session = AsyncMock(return_value=Mock(csrf="csrf"))
+    service._has_account_phone_notice = AsyncMock(return_value=False)
+    service._account_user = AsyncMock(return_value=Mock(id="user", user_type=user_type))
+    service._admin_eligible = Mock(return_value=True)
+    service._database = lambda: Mock(engine=Mock(begin=_savepoint))
+
+    if allowed:
+        await service.account_phone("session", csrf="csrf", action="remove")
+        service._phone_verification.remove.assert_awaited_once()
+    else:
+        with pytest.raises(OidcServiceError) as failure:
+            await service.account_phone("session", csrf="csrf", action="remove")
+        assert failure.value.status_code == 403
+        service._phone_verification.remove.assert_not_awaited()

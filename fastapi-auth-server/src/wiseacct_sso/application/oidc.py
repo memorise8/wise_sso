@@ -265,6 +265,7 @@ class AccountOverview:
     name: str | None = field(repr=False)
     email: str | None = field(repr=False)
     phone_notice: bool = False
+    phone_required: bool = False
 
 
 class OidcService:
@@ -1697,6 +1698,12 @@ class OidcService:
             elif action == "verify":
                 await phone.verify(connection, redis, user.id, token, value)
             elif action == "remove":
+                if self._signup_phone_required and user.user_type == "CUSTOMER":
+                    raise OidcServiceError(
+                        "access_denied",
+                        "휴대전화 번호는 필수입니다. 새 번호를 인증해 변경해 주세요.",
+                        status_code=403,
+                    )
                 await phone.remove(connection, redis, user.id)
             view = (
                 await phone.view(connection, redis, user.id, token)
@@ -1739,6 +1746,7 @@ class OidcService:
             name=user.name,
             email=user.email,
             phone_notice=phone_notice,
+            phone_required=self._signup_phone_required and user.user_type == "CUSTOMER",
         )
 
     async def continue_social_signup(
