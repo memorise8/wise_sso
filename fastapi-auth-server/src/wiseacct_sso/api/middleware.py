@@ -771,7 +771,6 @@ class SecurityHeadersMiddleware:
                             or scope.get("path") in {
                                 "/oauth2/login", "/oauth2/account",
                                 "/oauth2/social-signup/phone", "/oauth2/social-signup/code",
-                                "/oauth2/social-signup/link-email",
                             }
                             or (
                                 scope.get("path") == "/oauth2/social-signup/confirm"

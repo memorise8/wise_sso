@@ -27,6 +27,7 @@ from wiseacct_sso.application.oidc import (
     AuthorizationStart,
     OidcRequestContext,
     OidcService,
+    OidcServiceError,
     SocialEmailDuplicate,
     SocialSignupRequired,
 )

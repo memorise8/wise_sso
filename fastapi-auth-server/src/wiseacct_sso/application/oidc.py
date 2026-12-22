@@ -90,7 +90,7 @@ from wiseacct_sso.persistence.admin_user_detail import (
     read_user_sessions,
 )
 from wiseacct_sso.persistence.database import Database, database_only_transaction
-from wiseacct_sso.persistence.models import CustomerPhone, User, utc_now_ms
+from wiseacct_sso.persistence.models import CustomerPhone, utc_now_ms
 from wiseacct_sso.persistence.models import UserStatus as PersistenceUserStatus
 from wiseacct_sso.persistence.oidc import (
     OidcIdentityStore,
@@ -640,7 +640,9 @@ class OidcService:
         transaction = await self._transactions.create(
             OidcAuthorizationTransactionCreateInput(
                 client_id=client.client_id,
-                redirect_uri=FANTRA_CALLBACK if code_challenge is not None else (lab_home or FANTRA_HOME),
+                redirect_uri=(
+                    FANTRA_CALLBACK if code_challenge is not None else (lab_home or FANTRA_HOME)
+                ),
                 scopes=("openid",),
                 state=state,
                 nonce=None,
@@ -921,9 +923,10 @@ class OidcService:
                 pending is not None and pending.get("kind") == "email"
                 and await self._phone_link_matches(context.phone_link_token, pending, transaction)
             ):
+                name = {"kakao": "카카오", "naver": "네이버", "google": "Google"}[profile.provider]
                 raise OidcServiceError(
                     "social_email_link_failed",
-                    "연결하려는 네이버 계정으로는 기존 계정에 로그인할 수 없습니다. "
+                    f"이 {name} 계정으로는 기존 계정에 로그인할 수 없습니다. "
                     "기존 로그인 방법을 사용해 주세요.",
                     status_code=409,
                 )
