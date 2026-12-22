@@ -18,13 +18,16 @@ import structlog
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
-
 from wiseacct_sso.application.phone_verification import (
     PhoneAlreadyRegistered,
     PhoneVerification,
     PhoneView,
 )
-from wiseacct_sso.domain.auth import PasswordAuthFailure, PasswordAuthReason, normalize_email
+from wiseacct_sso.domain.auth import (
+    PasswordAuthFailure,
+    PasswordAuthReason,
+    normalize_email,
+)
 from wiseacct_sso.domain.external_accounts import is_expired
 from wiseacct_sso.domain.oauth import OAuthProfile, OAuthProvider
 from wiseacct_sso.domain.oidc import (
@@ -36,7 +39,10 @@ from wiseacct_sso.domain.oidc import (
     verify_pkce,
 )
 from wiseacct_sso.domain.users import Role
-from wiseacct_sso.infrastructure.auth_state import AuthHandoffCreateInput, AuthHandoffStore
+from wiseacct_sso.infrastructure.auth_state import (
+    AuthHandoffCreateInput,
+    AuthHandoffStore,
+)
 from wiseacct_sso.infrastructure.mail import MailService
 from wiseacct_sso.infrastructure.oauth_providers import (
     OAuthProviderClient,
@@ -81,9 +87,8 @@ from wiseacct_sso.persistence.admin_user_detail import (
     read_user_sessions,
 )
 from wiseacct_sso.persistence.database import Database, database_only_transaction
-from wiseacct_sso.persistence.models import CustomerPhone
+from wiseacct_sso.persistence.models import CustomerPhone, utc_now_ms
 from wiseacct_sso.persistence.models import UserStatus as PersistenceUserStatus
-from wiseacct_sso.persistence.models import utc_now_ms
 from wiseacct_sso.persistence.oidc import (
     OidcIdentityStore,
     OidcUserRecord,
@@ -220,6 +225,10 @@ class UserInfo:
 
 ADMIN_AUTH_MAX_AGE_SECONDS = 15 * 60
 FANTRA_HOME = "https://fantra.co.kr/"
+LAB_CUSTOMER_ORIGINS = {
+    "https://auth-lab.wiseaccounting.co.kr": "https://customer-test.wiseaccounting.co.kr",
+    "https://localhost:4444": "https://localhost:4445",
+}
 FANTRA_CALLBACK = "https://fantra.co.kr/auth/callback"
 ACCOUNT_BROWSER_CLIENT = "wise-sso-account"
 ACCOUNT_BROWSER_DESTINATION = "/oauth2/account"
@@ -534,7 +543,9 @@ class OidcService:
             None,
         )
         if not self._signup_phone_required or client is None:
-            raise OidcServiceError("invalid_request", "소셜 가입을 사용할 수 없습니다.", status_code=404)
+            raise OidcServiceError(
+                "invalid_request", "소셜 가입을 사용할 수 없습니다.", status_code=404
+            )
         try:
             validate_pkce_request(
                 code_challenge, "S256" if code_challenge is not None else None,
@@ -972,7 +983,8 @@ class OidcService:
         name = {"kakao": "카카오", "naver": "네이버", "google": "Google"}[provider]
         return OidcServiceError(
             "social_provider_already_linked",
-            f"이 계정에는 이미 다른 {name} 계정이 연결돼 있습니다. 기존 로그인 방법으로 로그인해 주세요.",
+            f"이 계정에는 이미 다른 {name} 계정이 연결돼 있습니다. "
+            "기존 로그인 방법으로 로그인해 주세요.",
             status_code=409,
         )
 
@@ -985,10 +997,24 @@ class OidcService:
         return b"wiseacct:oidc:phone-link:" + oidc_secret_digest(token).encode()
 
     async def _pending_phone_link(self, token: str | None) -> _PendingPhoneLink | None:
-        if token is None or self._redis is None or re.fullmatch(r"[A-Za-z0-9_-]{43}", token) is None:
+        if (
+            token is None or self._redis is None
+            or re.fullmatch(r"[A-Za-z0-9_-]{43}", token) is None
+        ):
             return None
         raw = await self._redis().get_raw(self._phone_link_key(token))
         return cast(_PendingPhoneLink, json.loads(raw)) if raw is not None else None
+
+    async def _phone_link_matches(
+        self, token: str, pending: _PendingPhoneLink, transaction: OidcAuthorizationTransaction,
+    ) -> bool:
+        if pending["client_id"] != transaction.client_id:
+            return False
+        if pending["binding"] in (None, transaction.browser_binding_hash):
+            return True
+        return self._redis is not None and await self._redis().get_raw(
+            self._phone_link_key(token) + b":retry"
+        ) == b"1"
 
     async def phone_link_for_login(
         self, transaction_id: str, browser_binding: str, cookie: str
@@ -1000,8 +1026,7 @@ class OidcService:
             return False
         return (
             pending is not None
-            and pending["client_id"] == transaction.client_id
-            and pending["binding"] in (None, transaction.browser_binding_hash)
+            and await self._phone_link_matches(cookie, pending, transaction)
         )
 
     async def start_phone_link(
@@ -1010,7 +1035,9 @@ class OidcService:
     ) -> PhoneLinkStart:
         transaction, _ = await self._signup_profile(transaction_id, browser_binding, csrf_token)
         if self._redis is None:
-            raise OidcServiceError("temporarily_unavailable", "계정 연결을 이용할 수 없습니다.", status_code=503)
+            raise OidcServiceError(
+                "temporarily_unavailable", "계정 연결을 이용할 수 없습니다.", status_code=503
+            )
         redis = self._redis()
         proofs = OidcSocialEmailProofStore(redis)
         binding = {"signup_id": transaction_id, "browser_binding": browser_binding}
@@ -1036,9 +1063,11 @@ class OidcService:
         await redis.consume(self._signup_key(transaction_id))
         if context.phone_link_token is not None:
             await redis.consume(self._phone_link_key(context.phone_link_token))
+        browser_origin = LAB_CUSTOMER_ORIGINS.get(self._signup_origin or "", FANTRA_HOME)
         destination = (
-            "https://fantra.co.kr/login" if transaction.browser_signup else
-            _url_with_query("/oauth2/login", transaction=transaction_id)
+            browser_origin.rstrip("/") + "/login"
+            if transaction.browser_signup
+            else _url_with_query("/oauth2/login", transaction=transaction_id)
         )
         return PhoneLinkStart(destination, cookie)
 
@@ -1053,13 +1082,9 @@ class OidcService:
         pending = await self._pending_phone_link(token)
         if (
             token is None or pending is None or self._redis is None
-            or pending["client_id"] != transaction.client_id
-            or pending["binding"] not in (None, transaction.browser_binding_hash)
+            or not await self._phone_link_matches(token, pending, transaction)
         ):
             return False
-        if await self._redis().consume(self._phone_link_key(token)) is None:
-            return True
-
         profile = OAuthProfile(**pending["profile"])
         reason = "phone_duplicate"
         linked = False
@@ -1088,8 +1113,14 @@ class OidcService:
                     client_id=transaction.client_id, reason_code=reason,
                     context=context, provider=profile.provider,
                 )
-        except IntegrityError as error:
-            self._report_cleanup_failure("phone_link_integrity", error)
+        except IntegrityError:
+            async with connection.begin_nested():
+                await self._create_audit(
+                    connection, event_type="oidc_social_link",
+                    outcome="failure", user_id=user_id, client_id=transaction.client_id,
+                    reason_code="phone_link_provider_conflict",
+                    context=context, provider=profile.provider,
+                )
         return True
 
     async def confirm_social_signup(
@@ -1171,7 +1202,9 @@ class OidcService:
                     "owner_id": duplicate.owner_user_id,
                     "number_tag": phone.lookup_tag(verified_number),
                     "client_id": transaction.client_id,
-                    "binding": None if transaction.browser_signup else transaction.browser_binding_hash,
+                    "binding": (
+                        None if transaction.browser_signup else transaction.browser_binding_hash
+                    ),
                     "profile": asdict(profile),
                     "email_proof_digest": oidc_secret_digest(token),
                 }
@@ -1420,6 +1453,10 @@ class OidcService:
         prepared_session: str | None = None
         browser_redirect: str | None = None
         clear_phone_link = False
+        link_token = context.phone_link_token
+        link_redis = self._redis() if allow_phone_link and link_token and self._redis else None
+        link_key = self._phone_link_key(link_token) if link_redis and link_token else None
+        link_claim: bytes | None = None
         auth_time = (
             existing_session.auth_time if existing_session is not None else self._clock_ms() // 1000
         )
@@ -1501,15 +1538,21 @@ class OidcService:
                         and client.allow_social_signup
                         and user is not None
                         and user.user_type == "CUSTOMER"
-                        and context.phone_link_token is not None
+                        and link_redis is not None
+                        and link_key is not None
                     ):
                         try:
-                            clear_phone_link = await self._finish_phone_link(
-                                connection, user_id, transaction, context
-                            )
+                            claim = secrets.token_urlsafe(32).encode()
+                            if await link_redis.set_if_absent(
+                                link_key + b":claim", claim, PHONE_LINK_TTL_SECONDS
+                            ):
+                                link_claim = claim
+                                clear_phone_link = await self._finish_phone_link(
+                                    connection, user_id, transaction, context
+                                )
                         except Exception as error:
                             self._report_cleanup_failure("finish_phone_link", error)
-                            clear_phone_link = True
+                            clear_phone_link = False
                     notice_token = context.session_token if existing_session else prepared_session
                     if (
                         show_phone_notice
@@ -1590,7 +1633,15 @@ class OidcService:
                             )
                     if prepared_session is not None and self._sessions is not None:
                         await self._sessions.revoke(context.session_token)
-        except Exception:
+        except BaseException:
+            if clear_phone_link and link_redis is not None and link_key is not None:
+                try:
+                    await link_redis.set_if_absent(
+                        link_key + b":retry", b"1", PHONE_LINK_TTL_SECONDS
+                    )
+                except Exception as error:
+                    self._report_cleanup_failure("keep_phone_link_retry", error)
+            clear_phone_link = False
             if prepared_code is not None:
                 await self._best_effort_consume_code(prepared_code, transaction.client_id)
             if prepared_session is not None and self._sessions is not None:
@@ -1599,6 +1650,14 @@ class OidcService:
                 except Exception as error:
                     self._report_cleanup_failure("revoke_sso_session", error)
             raise
+        finally:
+            if link_claim is not None and link_redis is not None and link_key is not None:
+                try:
+                    if clear_phone_link:
+                        await link_redis.consume(link_key)
+                    await link_redis.consume_if_exact(link_key + b":claim", link_claim)
+                except Exception as error:
+                    self._report_cleanup_failure("finish_phone_link_cleanup", error)
         if browser_redirect is not None:
             return AuthorizationResult(
                 browser_redirect, session_token=prepared_session,

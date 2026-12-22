@@ -9,7 +9,6 @@ from typing import Literal, Protocol, cast
 
 from sqlalchemy import delete, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection
-
 from wiseacct_sso.persistence.models import (
     PasswordCredential,
     Role,
@@ -219,7 +218,8 @@ class OidcIdentityStore:
             or user.status is not UserStatus.ACTIVE
             or user.email != email
             or any(role.name in {"admin", "viewer"} for role in user.roles)
-            or (signup_role.service_key, signup_role.name) not in {(role.service_key, role.name) for role in user.roles}
+            or (signup_role.service_key, signup_role.name)
+            not in {(role.service_key, role.name) for role in user.roles}
             or (user.account_expires_at is not None and user.account_expires_at <= now)
         ):
             return None
@@ -248,7 +248,8 @@ class OidcIdentityStore:
             or user.email_verified
             or user.status is not UserStatus.ACTIVE
             or (user.account_expires_at is not None and user.account_expires_at <= now)
-            or {(role.service_key, role.name) for role in user.roles} != {(signup_role.service_key, signup_role.name)}
+            or {(role.service_key, role.name) for role in user.roles}
+            != {(signup_role.service_key, signup_role.name)}
         ):
             return None
         password = await connection.execute(

@@ -18,10 +18,16 @@ from pydantic import (
     model_validator,
 )
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
-
-from wiseacct_sso.domain.fantra_roles import FANTRA_DEFAULT_ROLE_NAMES, is_fantra_service
+from wiseacct_sso.domain.fantra_roles import (
+    FANTRA_DEFAULT_ROLE_NAMES,
+    is_fantra_service,
+)
 from wiseacct_sso.infrastructure.sens_sms import SensSmsSettings
-from wiseacct_sso.oidc_config import OidcClientPolicy, OidcClientRegistry, ServiceClientPolicy
+from wiseacct_sso.oidc_config import (
+    OidcClientPolicy,
+    OidcClientRegistry,
+    ServiceClientPolicy,
+)
 
 NonEmptyString = Annotated[str, StringConstraints(min_length=1)]
 OAuthProvider = Literal["google", "naver", "kakao"]
@@ -692,7 +698,9 @@ class Settings(BaseSettings):
         ):
             raise ValueError("lab-customer social signup requires the Wise Lab OIDC origin")
         if self.lab_signup_phone_required and (self.lab_phone_secret is None or lab_signup is None):
-            raise ValueError("Lab signup requires Lab phone verification and lab-customer social signup")
+            raise ValueError(
+                "Lab signup requires Lab phone verification and lab-customer social signup"
+            )
         if self.phone_signup_required and (
             self.phone_sens is None or self.phone_verification_secret is None
         ):

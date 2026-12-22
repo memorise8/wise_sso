@@ -2,7 +2,6 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-
 from wiseacct_sso.application.oidc import OidcRequestContext, OidcService
 
 
@@ -37,7 +36,7 @@ async def test_complete_phone_link_checks_account_browser_and_current_phone(
         },
     }
     service._pending_phone_link = AsyncMock(return_value=pending)
-    redis = Mock(consume=AsyncMock(return_value=b"offer"))
+    redis = Mock(consume=AsyncMock(), get_raw=AsyncMock(return_value=None))
     service._redis = lambda: redis
     service._identities = Mock(link_social_provider=AsyncMock(return_value=can_link))
     service._create_audit = AsyncMock()
@@ -54,7 +53,7 @@ async def test_complete_phone_link_checks_account_browser_and_current_phone(
         service._create_audit.assert_not_awaited()
     else:
         assert handled
-        redis.consume.assert_awaited_once()
+        redis.consume.assert_not_awaited()
         assert service._create_audit.await_args.kwargs["outcome"] == expected_outcome
         assert service._create_audit.await_args.kwargs["reason_code"] == reason
 
@@ -91,3 +90,62 @@ async def test_required_customer_phone_cannot_be_removed(required, user_type, al
             await service.account_phone("session", csrf="csrf", action="remove")
         assert failure.value.status_code == 403
         service._phone_verification.remove.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("commit_fails", [False, True])
+async def test_phone_link_cookie_consumed_only_after_commit(commit_fails: bool) -> None:
+    events = []
+    service = object.__new__(OidcService)
+    service._clock_ms = lambda: 0
+    service._sessions = None
+    service._signup_phone_required = False
+    service._client = Mock(return_value=Mock(allow_social_signup=True))
+    service._eligible_identity = Mock(return_value=(None, None))
+    service._identities = Mock(lock_user=AsyncMock(
+        return_value=Mock(user_type="CUSTOMER", session_version=0)
+    ))
+    service._finish_phone_link = AsyncMock(return_value=True)
+    service._create_audit = AsyncMock()
+    service._codes = Mock(create=AsyncMock(return_value="code"))
+    service._best_effort_consume_code = AsyncMock()
+    connection = Mock()
+
+    @asynccontextmanager
+    async def transaction_context():
+        yield connection
+        if commit_fails:
+            events.append("rollback")
+            raise RuntimeError("commit failed")
+        events.append("commit")
+
+    async def consume(_key):
+        events.append("consume")
+
+    redis = Mock(
+        set_if_absent=AsyncMock(return_value=True),
+        consume=AsyncMock(side_effect=consume),
+        consume_if_exact=AsyncMock(),
+    )
+    service._redis = lambda: redis
+    service._database = lambda: Mock(engine=Mock(begin=transaction_context))
+    transaction = Mock(
+        client_id="fantra-oidc", browser_signup=False,
+        redirect_uri="https://fantra.co.kr/auth/callback", state=None,
+    )
+    context = OidcRequestContext(None, None, phone_link_token="L" * 43)
+
+    if commit_fails:
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await service._complete_authorization(
+                "owner", transaction, context, login_method="password", allow_phone_link=True,
+            )
+        assert events == ["rollback"]
+        assert redis.set_if_absent.await_args.args[0].endswith(b":retry")
+    else:
+        result = await service._complete_authorization(
+            "owner", transaction, context, login_method="password", allow_phone_link=True,
+        )
+        assert result.clear_phone_link
+        assert events == ["commit", "consume"]
+    redis.consume_if_exact.assert_awaited_once()

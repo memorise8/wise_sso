@@ -18,22 +18,22 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.exceptions import HTTPException as StarletteHttpException
-
 from wiseacct_sso.api.dependencies import Phase6Services, audit_context
 from wiseacct_sso.application.auth import PASSWORD_SIGNUP_PHONE_PATH, Phase5AuthService
 from wiseacct_sso.application.invitations import EmployeeInvitationService
 from wiseacct_sso.application.oidc import (
+    FANTRA_CALLBACK,
+    LAB_CUSTOMER_ORIGINS,
+    PHONE_LINK_COOKIE,
+    PHONE_LINK_TTL_SECONDS,
     AuthorizationRequest,
     AuthorizationResult,
     AuthorizationStart,
-    FANTRA_CALLBACK,
-    PHONE_LINK_COOKIE,
-    PHONE_LINK_TTL_SECONDS,
     OidcRequestContext,
-    PhoneLinkStart,
-    PhoneSignupDuplicate,
     OidcService,
     OidcServiceError,
+    PhoneLinkStart,
+    PhoneSignupDuplicate,
     SocialSignupRequired,
     TokenExchangeInput,
     TokenResponse,
@@ -46,7 +46,9 @@ from wiseacct_sso.application.phone_verification import (
 )
 from wiseacct_sso.application.service_clients import ServiceAuthError, ServiceClientAuth
 from wiseacct_sso.application.service_invitations import ServiceInvitationService
-from wiseacct_sso.application.service_password_change import ServicePasswordChangeService
+from wiseacct_sso.application.service_password_change import (
+    ServicePasswordChangeService,
+)
 from wiseacct_sso.domain.oauth import OAUTH_PROVIDERS, OAuthProvider
 from wiseacct_sso.domain.users import DomainError
 from wiseacct_sso.domain.verification import InvalidVerificationTokenError
@@ -219,10 +221,7 @@ def build_oidc_app(
     """Build the full-path OIDC application used by the outer dispatch middleware."""
 
     origin = _canonical_origin(public_origin)
-    lab_customer_origin = {
-        "https://auth-lab.wiseaccounting.co.kr": "https://customer-test.wiseaccounting.co.kr",
-        "https://localhost:4444": "https://localhost:4445",
-    }.get(origin)
+    lab_customer_origin = LAB_CUSTOMER_ORIGINS.get(origin)
     if len(set(providers)) != len(providers) or any(
         provider not in OAUTH_PROVIDERS for provider in providers
     ):
@@ -596,7 +595,10 @@ def build_oidc_app(
             return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
         except OidcServiceError as error:
             if error.error == "social_provider_already_linked":
-                login_url = "https://fantra.co.kr/login" if origin == "https://auth.wiseaccounting.co.kr" else "/login"
+                login_url = (
+                    "https://fantra.co.kr/login"
+                    if origin == "https://auth.wiseaccounting.co.kr" else "/login"
+                )
                 return _account_error_page(
                     "이미 연결된 로그인 방법", error.description, error.status_code,
                     reauth_url=login_url, login_label="로그인 화면으로 돌아가기",
@@ -611,7 +613,9 @@ def build_oidc_app(
 
     @app.post("/oauth2/social-signup/phone", include_in_schema=False)
     async def social_signup_phone(request: Request) -> Response:
-        login_url = "https://fantra.co.kr/" if origin == "https://auth.wiseaccounting.co.kr" else "/login"
+        login_url = (
+            "https://fantra.co.kr/" if origin == "https://auth.wiseaccounting.co.kr" else "/login"
+        )
         if signup_service is None:
             return _login_error_page("가입 서비스를 사용할 수 없습니다.", 404)
         try:
@@ -662,7 +666,9 @@ def build_oidc_app(
                 return _signup_phone_page(
                     transaction, csrf, token, view, message=str(error), status=error.status,
                     code_error=action == "verify" and not isinstance(error, PhoneAlreadyRegistered),
-                    existing_login_url=login_url if isinstance(error, PhoneAlreadyRegistered) else None,
+                    existing_login_url=(
+                        login_url if isinstance(error, PhoneAlreadyRegistered) else None
+                    ),
                     offer_phone_link=isinstance(error, PhoneSignupDuplicate),
                 )
         except ParseError:
@@ -1696,7 +1702,8 @@ def _phone_section(
         content.extend((
             '<div class="account-phone-step">',
             send,
-            f'<p class="panel-lead">{prefix}<strong>{html.escape(view.pending)}</strong>로 보냈습니다.</p>',
+            f'<p class="panel-lead">{prefix}<strong>{html.escape(view.pending)}</strong>'
+            "로 보냈습니다.</p>",
             f'<p class="account-inbox">랩 수신함 <code>{html.escape(view.lab_code)}</code></p>'
             if view.lab_code else "",
             form(

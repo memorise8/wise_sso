@@ -169,7 +169,9 @@ class OidcClientPolicy(BaseModel):
     @model_validator(mode="after")
     def validate_role_projection(self) -> Self:
         user_types = set(self.allowed_user_types or ())
-        signup_role = ("lab-customer", "user") if self.client_id == "lab-customer" else ("fantra", "user")
+        signup_role = (
+            ("lab-customer", "user") if self.client_id == "lab-customer" else ("fantra", "user")
+        )
         if self.allow_social_signup and (
             "CUSTOMER" not in user_types
             or not user_types <= {"CUSTOMER", "EMPLOYEE"}
@@ -177,7 +179,8 @@ class OidcClientPolicy(BaseModel):
             != {signup_role}
         ):
             raise ValueError(
-                "Social signup requires the client customer role and CUSTOMER with optional EMPLOYEE"
+                "Social signup requires the client customer role and CUSTOMER "
+                "with optional EMPLOYEE"
             )
         projected = set(self.groups_service_keys)
         if any(role.service_key not in projected for role in self.required_roles):

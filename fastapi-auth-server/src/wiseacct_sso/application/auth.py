@@ -11,7 +11,6 @@ from uuid import uuid4
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
-
 from wiseacct_sso.application.phone_verification import PhoneVerification, PhoneView
 from wiseacct_sso.config import RelyingClientPolicy
 from wiseacct_sso.domain.auth import (
@@ -69,7 +68,11 @@ from wiseacct_sso.infrastructure.oauth_providers import (
     OAuthProviderInvalidResponseError,
     authorization_url,
 )
-from wiseacct_sso.infrastructure.redis import RedisStateStore, node_utf8_bytes, rate_limit_key
+from wiseacct_sso.infrastructure.redis import (
+    RedisStateStore,
+    node_utf8_bytes,
+    rate_limit_key,
+)
 from wiseacct_sso.infrastructure.security import (
     DUMMY_PASSWORD_HASH,
     AsyncPasswordHasher,
@@ -548,7 +551,9 @@ class Phase5AuthService:
             record = await self._verification.find_token(connection, token_hash=sha256_token(token))
             if (
                 record is None or record.used_at is not None or record.expires_at <= utc_now_ms()
-                or not await self._verification.is_pending_signup(connection, user_id=record.user_id)
+                or not await self._verification.is_pending_signup(
+                    connection, user_id=record.user_id
+                )
             ):
                 raise InvalidVerificationTokenError
         redis = self._redis()
@@ -615,12 +620,22 @@ class Phase5AuthService:
                         return domain_record, None, True
                     if not pending and verified_number is not None:
                         raise InvalidVerificationTokenError
+                signup_role = self._signup_role
+                if (
+                    verified_number is not None
+                    and signup_role.service_key == "lab-customer"
+                    and domain_record.handoff is not None
+                ):
+                    client = self._client_for_handoff(domain_record.handoff)
+                    signup_role = DefaultRole(
+                        client.default_role.service_key, client.default_role.name
+                    )
                 activated = await self._verification.confirm(
                     connection,
                     token_id=domain_record.token_id,
                     user_id=domain_record.user_id,
                     used_at=now,
-                    **({"default_role": self._signup_role} if verified_number is not None else {}),
+                    **({"default_role": signup_role} if verified_number is not None else {}),
                 )
                 if activated is not None and phone is not None and verified_number is not None:
                     await phone.save_verified(connection, activated, verified_number)
