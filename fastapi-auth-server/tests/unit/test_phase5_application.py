@@ -378,7 +378,17 @@ async def test_lab_password_signup_defers_activation_until_phone_verified(
     monkeypatch.setattr(EmailVerificationStore, "confirm", activate)
     monkeypatch.setattr(auth, "_write_audit", audit)
 
-    result = await auth.confirm_email_verification("token", CONTEXT)
+    async def redeem(store: object, *, scope: str, challenge: str, code: str) -> str | None:
+        assert scope == "password-signup" and challenge == "challenge"
+        return "token" if code == "123456" else None
+
+    from wiseacct_sso.infrastructure.email_codes import EmailCodeStore
+
+    monkeypatch.setattr(EmailCodeStore, "redeem", redeem)
+    with pytest.raises(DomainError, match="인증번호"):
+        await auth.confirm_email_code("challenge", "000000", CONTEXT)
+    assert events == []
+    result = await auth.confirm_email_code("challenge", "123456", CONTEXT)
     assert result.status == "phone_required"
     assert result.redirect_url == (
         "https://auth-lab.wiseaccounting.co.kr/oauth2/password-signup/phone?token=token"
@@ -956,3 +966,41 @@ async def test_lab_registration_rejects_existing_verified_email(
             CONTEXT,
         )
     assert error.value.status_code == 409
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("has_duplicate", "can_delete", "expected_events"), [
+    (False, True, []), (True, False, ["begin", "delete", "rollback"]),
+    (True, True, ["begin", "delete", "commit"]),
+])
+async def test_cancel_password_signup_only_deletes_pending_account_after_duplicate(
+    monkeypatch: pytest.MonkeyPatch, has_duplicate, can_delete, expected_events,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from wiseacct_sso.domain.verification import InvalidVerificationTokenError
+
+    events: list[str] = []
+    auth = service(events, database=CommitBoundaryDatabase(events))
+    auth._signup_phone = cast(PhoneVerification, object())
+    redis = Mock(get_raw=AsyncMock(return_value=b"1" if has_duplicate else None))
+    monkeypatch.setattr(auth, "_redis", lambda: redis)
+
+    async def find_token(*args: object, **kwargs: object) -> EmailVerificationTokenRecord:
+        return EmailVerificationTokenRecord(
+            "verification-1", "pending-user", utc_now_ms() + timedelta(hours=1), None, None
+        )
+
+    async def delete_pending(*args: object, **kwargs: object) -> bool:
+        assert kwargs["user_id"] == "pending-user"
+        events.append("delete")
+        return can_delete
+
+    monkeypatch.setattr(EmailVerificationStore, "find_token", find_token)
+    monkeypatch.setattr(EmailVerificationStore, "cancel_pending_password_signup", delete_pending)
+    if has_duplicate and can_delete:
+        await auth.cancel_password_signup("email-proof")
+    else:
+        with pytest.raises(InvalidVerificationTokenError):
+            await auth.cancel_password_signup("email-proof")
+    assert events == expected_events

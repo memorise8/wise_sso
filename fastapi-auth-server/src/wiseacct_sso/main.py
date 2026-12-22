@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from sqlalchemy.engine import make_url
 from starlette.types import ASGIApp
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
 from wiseacct_sso import __version__
 from wiseacct_sso.api.dependencies import Phase4Services, Phase6Services
 from wiseacct_sso.api.errors import ExpressJsonResponse, install_error_handlers
@@ -252,7 +253,9 @@ def create_runtime_app() -> FastAPI:
     phone_sens = settings.phone_sens or settings.lab_phone_sens
     phone_verification = (
         PhoneVerification(
-            phone_secret, sens=SensSmsSender(phone_sens) if phone_sens is not None else None
+            phone_secret,
+            sens=SensSmsSender(phone_sens) if phone_sens is not None else None,
+            number_daily_limit=100 if settings.lab_phone_secret is not None else 5,
         )
         if phone_secret is not None else None
     )
@@ -304,6 +307,7 @@ def create_runtime_app() -> FastAPI:
             signup_origin=settings.oidc_public_origin,
             signup_phone_required=signup_phone_required,
             phone_verification=phone_verification,
+            account_social_link_enabled=settings.account_social_link_enabled,
         )
         invitation_service = EmployeeInvitationService(
             database=runtime_database,

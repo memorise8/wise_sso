@@ -676,3 +676,91 @@ async def test_userinfo_reports_external_term_and_stops_once_it_ends() -> None:
         await service.userinfo("oidc-access-token")
     assert caught.value.error == "invalid_token"
     assert access.revoked == ["oidc-access-token"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("provider", "email", "in_use", "owner", "trust"), [
+    ("naver", "person@example.test", False, None, True),
+    ("naver", "person@example.test", True, "owner", True),
+    ("naver", "person@example.test", True, None, True),
+    ("naver", None, False, None, False),
+    ("kakao", "person@example.test", True, "owner", True),
+    ("google", "person@gmail.com", True, "owner", True),
+    ("google", "person@example.test", True, "owner", False),
+])
+async def test_provider_email_can_skip_code_or_offer_existing_login(
+    monkeypatch: pytest.MonkeyPatch, provider: str, email: str | None, in_use: bool,
+    owner: str | None, trust: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from wiseacct_sso.application.oidc import SocialEmailDuplicate, SocialSignupRequired
+    from wiseacct_sso.domain.oauth import OAuthProfile
+
+    service, _, _, _ = build_fake_oidc_service()
+    records: dict[bytes, bytes] = {}
+
+    async def consume_state(*args: object) -> object:
+        return SimpleNamespace(transaction_id="transaction-1")
+
+    async def bound_transaction(*args: object) -> object:
+        return SimpleNamespace(
+            admin_browser=False, client_id="lab-customer", browser_signup=True,
+            code_challenge=None,
+            expires_at_epoch_ms=service._clock_ms() + 120_000,
+        )
+
+    async def fetch_profile(*args: object) -> OAuthProfile:
+        return OAuthProfile(
+            provider, "new-id", email, provider == "google", None, None,
+            signup_email_verified=provider == "kakao",
+        )
+
+    async def find_identity(*args: object, **kwargs: object) -> None:
+        return None
+
+    async def find_owner(*args: object, **kwargs: object) -> tuple[str, bool] | None:
+        assert kwargs["email"] == email
+        return (owner or "ineligible", owner is not None) if in_use else None
+
+    async def consume_record(key: bytes) -> bytes | None:
+        return records.pop(key, None)
+
+    async def audit(**kwargs: object) -> None:
+        return None
+
+    async def set_record(key: bytes, value: bytes, ttl: int) -> bool:
+        records[key] = value
+        return True
+
+    monkeypatch.setattr(service, "_provider_states", SimpleNamespace(consume_for_provider=consume_state))
+    monkeypatch.setattr(service, "_bound_transaction", bound_transaction)
+    monkeypatch.setattr(service, "_client", lambda _: SimpleNamespace(
+        allow_social_signup=True, required_roles=(SimpleNamespace(service_key="lab-customer", name="user"),)
+    ))
+    monkeypatch.setattr(service, "_write_failure_audit", audit)
+    service._account_social_link_enabled = True
+    monkeypatch.setattr(service, "_signup_mail", object())
+    monkeypatch.setattr(service, "_resolve_provider_config", lambda _: None)
+    monkeypatch.setattr(service, "_oauth_client", lambda: SimpleNamespace(fetch_profile=fetch_profile))
+    monkeypatch.setattr(service, "_redis", lambda: SimpleNamespace(set_if_absent=set_record, consume=consume_record))
+    monkeypatch.setattr(service, "_identities", SimpleNamespace(
+        find_existing_social_user_id=find_identity, email_owner_for_social_signup=find_owner,
+    ))
+
+    arguments = {
+        "provider": provider, "code": "code", "state": "state", "browser_binding": "browser",
+    }
+    if in_use and trust:
+        with pytest.raises(SocialEmailDuplicate) as blocked:
+            await service.provider_callback(**arguments, context=OidcRequestContext(None, None))
+        assert blocked.value.offer_link is (owner is not None)
+        assert blocked.value.proof_token is not None
+        assert email not in blocked.value.description
+        if owner:
+            assert any(b'"owner_id": "owner"' in record for record in records.values())
+    else:
+        result = await service.provider_callback(**arguments, context=OidcRequestContext(None, None))
+        assert isinstance(result, SocialSignupRequired)
+        assert result.email == email
+        assert bool(result.verified_email_token) == trust

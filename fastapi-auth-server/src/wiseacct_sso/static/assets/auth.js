@@ -334,10 +334,31 @@ document.querySelector("[data-form='login']")?.addEventListener("submit", (event
   });
 });
 
+const signupEmailForm = document.querySelector("[data-form='signup-email-code']");
+let signupEmail;
+let signupEmailChallenge;
+
+const sendSignupEmailCode = async () => {
+  const handoff = readSignupHandoff();
+  const result = await submitJson("/auth/email-verification/request", {
+    email: signupEmail,
+    delivery: "code",
+    ...(handoff ?? {})
+  });
+  if (typeof result?.challenge !== "string") {
+    setNotice("success", "이 주소로 가입을 계속할 수 있으면 인증 메일을 보냅니다. 이미 가입했다면 로그인해 주세요.");
+    return false;
+  }
+  signupEmailChallenge = result.challenge;
+  signupEmailForm.reset();
+  setNotice("success", `${signupEmail}에 보낸 인증번호 6자리를 입력해 주세요.`);
+  return true;
+};
+
 document.querySelector("[data-form='signup']")?.addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.currentTarget;
-  if (!(form instanceof HTMLFormElement)) {
+  if (!(form instanceof HTMLFormElement) || !(signupEmailForm instanceof HTMLFormElement)) {
     return;
   }
 
@@ -348,16 +369,42 @@ document.querySelector("[data-form='signup']")?.addEventListener("submit", (even
       password: values.password,
       name: values.name
     });
-    const handoff = readSignupHandoff();
-    const verification = await submitJson("/auth/email-verification/request", {
-      email: values.email,
-      ...(handoff ?? {})
-    });
-    const message = verification?.mailSent === true
-      ? "인증 메일을 보냈습니다. 이메일의 확인 링크를 열어 주세요."
-      : "이 주소로 가입을 계속할 수 있으면 인증 메일을 보냅니다. 이미 가입했다면 로그인해 주세요.";
-    setNotice("success", message);
+    signupEmail = values.email.trim();
+    if (await sendSignupEmailCode()) {
+      form.reset();
+      form.hidden = true;
+      signupEmailForm.hidden = false;
+      signupEmailForm.elements.namedItem("code")?.focus();
+    }
   });
+});
+
+signupEmailForm?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void withSubmitting(signupEmailForm, async () => {
+    const { code } = formValues(signupEmailForm);
+    const result = await submitJson("/auth/email-verification/confirm", {
+      challenge: signupEmailChallenge,
+      code
+    });
+    clearSignupHandoff();
+    if (typeof result?.redirectUrl === "string") {
+      window.location.assign(result.redirectUrl);
+      return;
+    }
+    signupEmailForm.hidden = true;
+    setNotice("success", "이메일 인증을 완료했습니다. 로그인해 주세요.");
+  });
+});
+
+document.querySelector("[data-resend-signup-email]")?.addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await withSubmitting(signupEmailForm, sendSignupEmailCode);
+  } finally {
+    button.disabled = false;
+  }
 });
 
 document.querySelector("[data-form='password-reset-request']")?.addEventListener("submit", (event) => {

@@ -21,7 +21,8 @@ SMTP_TIMEOUT_SECONDS = 10.0
 @dataclass(frozen=True, slots=True)
 class MailLinkMessage:
     kind: Literal[
-        "email-verification", "password-reset", "employee-invitation", "service-access-notice"
+        "email-verification", "email-verification-code", "password-reset",
+        "employee-invitation", "service-access-notice",
     ]
     to: str
     link: str
@@ -31,6 +32,8 @@ class MailService(Protocol):
     async def send_employee_invitation(self, *, to: str, invitation_url: str) -> None: ...
 
     async def send_email_verification(self, *, to: str, verification_url: str) -> None: ...
+
+    async def send_email_verification_code(self, *, to: str, code: str) -> None: ...
 
     async def send_password_reset(self, *, to: str, reset_url: str) -> None: ...
 
@@ -76,6 +79,9 @@ class FakeMailService:
     async def send_email_verification(self, *, to: str, verification_url: str) -> None:
         self.messages.append(MailLinkMessage("email-verification", to, verification_url))
 
+    async def send_email_verification_code(self, *, to: str, code: str) -> None:
+        self.messages.append(MailLinkMessage("email-verification-code", to, code))
+
     async def send_password_reset(self, *, to: str, reset_url: str) -> None:
         self.messages.append(MailLinkMessage("password-reset", to, reset_url))
 
@@ -97,6 +103,9 @@ class DevMailService:
         message = _redact_link_token(MailLinkMessage("email-verification", to, verification_url))
         self._logger.info("dev mail captured", kind=message.kind, to=message.to, link=message.link)
 
+    async def send_email_verification_code(self, *, to: str, code: str) -> None:
+        self._logger.info("dev mail captured", kind="email-verification-code", to=to)
+
     async def send_password_reset(self, *, to: str, reset_url: str) -> None:
         message = _redact_link_token(MailLinkMessage("password-reset", to, reset_url))
         self._logger.info("dev mail captured", kind=message.kind, to=message.to, link=message.link)
@@ -114,6 +123,10 @@ class SmtpMailService:
             f"Use this link to verify your email: {verification_url}",
             _verification_html(verification_url),
         )
+
+    async def send_email_verification_code(self, *, to: str, code: str) -> None:
+        text = f"가입 화면에 이메일 인증번호 {code}를 입력해 주세요. 최대 10분 동안 유효합니다."
+        await asyncio.to_thread(self._send, to, "Wise SSO 이메일 인증번호", text, f"<p>{text}</p>")
 
     async def send_password_reset(self, *, to: str, reset_url: str) -> None:
         await asyncio.to_thread(

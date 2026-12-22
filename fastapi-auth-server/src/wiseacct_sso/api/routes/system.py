@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.datastructures import Headers
 
 from wiseacct_sso.api.staticfiles import conditional_file_response
+from wiseacct_sso.application.oidc import LAB_CUSTOMER_ORIGINS
 from wiseacct_sso.config import Settings
 
 ReadinessCheck = Callable[[], bool | Awaitable[bool]]
@@ -73,14 +74,22 @@ def build_system_router(
             "claims_supported": list(ACCESS_TOKEN_CLAIMS),
         }
 
+    signup_phone_required = settings.phone_signup_required or settings.lab_signup_phone_required
+    lab_customer_origin = LAB_CUSTOMER_ORIGINS.get(settings.oidc_public_origin or "")
+
     def html_response(filename: str, request: Request) -> Response:
         if filename == "auth-portal.html":
             page = (static_root / filename).read_text()
-            if request.url.path == "/signup" and settings.phone_signup_required:
+            social_entry = None
+            if request.url.path == "/signup" and signup_phone_required:
+                social_entry = "/oauth2/signup"
+            elif request.url.path in {"/", "/login"} and settings.lab_signup_phone_required:
+                social_entry = "/oauth2/portal/login"
+            if social_entry:
                 for provider in ("google", "naver", "kakao"):
                     if getattr(settings, f"oidc_{provider}_redirect_uri") is not None:
                         page = page.replace(
-                            f'href="/auth/{provider}"', f'href="/oauth2/signup/{provider}"'
+                            f'href="/auth/{provider}"', f'href="{social_entry}/{provider}"'
                         )
                     else:
                         page = re.sub(
@@ -116,13 +125,22 @@ def build_system_router(
         return endpoint
 
     def portal_entry(request: Request) -> Response:
-        if settings.phone_signup_required and "client_id" not in request.query_params:
-            if request.url.path == "/signup":
-                return html_response("auth-portal.html", request)
-            if request.url.path == "/login":
-                return RedirectResponse(
-                    "https://fantra.co.kr/", 303, headers={"cache-control": "no-store"}
-                )
+        if request.url.path == "/signup" and signup_phone_required:
+            return html_response("auth-portal.html", request)
+        if (
+            request.url.path in {"/", "/login"} and settings.lab_signup_phone_required
+            and lab_customer_origin and "client_id" not in request.query_params
+        ):
+            return RedirectResponse(
+                lab_customer_origin + "/login", 303, headers={"cache-control": "no-store"}
+            )
+        if (
+            request.url.path == "/login" and settings.phone_signup_required
+            and "client_id" not in request.query_params
+        ):
+            return RedirectResponse(
+                "https://fantra.co.kr/", 303, headers={"cache-control": "no-store"}
+            )
         # Opened directly, the portal would silently sign people into TEMIS from the
         # SSO domain. Send them to the service instead, which starts a proper handoff.
         if settings.portal_entry_url and "client_id" not in request.query_params:

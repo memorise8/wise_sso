@@ -27,7 +27,7 @@ from wiseacct_sso.application.oidc import (
     AuthorizationStart,
     OidcRequestContext,
     OidcService,
-    OidcServiceError,
+    SocialEmailDuplicate,
     SocialSignupRequired,
 )
 from wiseacct_sso.domain.oauth import OAuthProfile
@@ -54,7 +54,7 @@ from wiseacct_sso.persistence.models import (
     UserStatus,
     utc_now_ms,
 )
-from wiseacct_sso.persistence.oidc import OidcIdentityStore
+from wiseacct_sso.persistence.oidc import OidcIdentityStore, SocialEmailAlreadyRegistered
 from wiseacct_sso.persistence.stores import OAuthProfileRecord
 
 ENABLED = os.getenv("WISEACCT_OIDC_RUNTIME_INTEGRATION") == "1"
@@ -820,19 +820,23 @@ async def test_verified_social_signup_links_customer_and_preserves_privileged_us
         assert record is not None and record.email_verified and record.email == email
         assert record.user_type == "CUSTOMER"
         assert ("fantra", "user") in {(role.service_key, role.name) for role in record.roles}
-        assert await identities.enroll_verified_social_user(
-            connection,
-            profile=profile("naver", "link"),
-            email=email,
-            now=now,
-        ) == (customer, False)
+        # Signup never links an existing account; the customer must sign in first.
+        async with connection.begin_nested() as savepoint:
+            with pytest.raises(SocialEmailAlreadyRegistered):
+                await identities.enroll_verified_social_user(
+                    connection, profile=profile("naver", "link"), email=email, now=now
+                )
+            await savepoint.rollback()
         assert (
             await identities.find_existing_social_user_id(
                 connection,
                 provider="naver",
                 provider_user_id=f"{unique}-link",
             )
-            == customer
+            is None
+        )
+        assert await identities.link_social_provider(
+            connection, user_id=customer, profile=profile("naver", "link"), now=now
         )
 
         await connection.execute(
@@ -1075,10 +1079,11 @@ async def test_social_signup_client_admits_linked_employee_without_auto_linking(
         unlinked_subject = f"{unique}-unlinked"
         denied_start, denied_result = await sign_in(unlinked_subject)
         assert isinstance(denied_result, SocialSignupRequired)
-        with pytest.raises(OidcServiceError) as denied:
+        with pytest.raises(SocialEmailDuplicate) as denied:
             await verify_email(denied_start, employee_email)
-        assert denied.value.status_code == 403
-        assert denied.value.error == "access_denied"
+        assert denied.value.status_code == 409
+        assert denied.value.error == "social_email_registered"
+        assert not denied.value.offer_link
         async with database.connection() as connection:
             assert (
                 await identities.find_existing_social_user_id(
@@ -1096,6 +1101,205 @@ async def test_social_signup_client_admits_linked_employee_without_auto_linking(
             assert customer is not None
             assert customer.user_type == "CUSTOMER"
             assert customer.email == customer_email and customer.email_verified
+    finally:
+        await redis.close()
+        await database.close()
+
+
+async def test_social_signup_on_existing_email_links_only_after_signing_in() -> None:
+    database = Database(DATABASE_URL)
+    redis = RedisStateStore.from_options(RedisOptions(url=REDIS_URL))
+    identities = OidcIdentityStore()
+    unique = uuid4().hex
+    owner_email = f"owner-{unique}@integration.invalid"
+    other_email = f"other-{unique}@integration.invalid"
+    client = OidcClientPolicy.model_validate(
+        {
+            "clientId": "social-link-runtime",
+            "redirectUris": ["https://customer.integration.invalid/callback"],
+            "clientSecretHash": CLIENT_SECRET_HASH,
+            "allowedUserTypes": ["CUSTOMER", "EMPLOYEE"],
+            "allowSocialSignup": True,
+            "requiredRoles": [{"serviceKey": "fantra", "name": "user"}],
+            "groupsServiceKeys": ["fantra"],
+            "requirePkce": True,
+        }
+    )
+    redirect_uri = client.redirect_uris[0]
+    proofs: dict[str, str] = {}
+    email_codes: dict[str, str] = {}
+
+    def provider_config(provider: str) -> OAuthProviderConfig:
+        return OAuthProviderConfig(
+            authorize_endpoint="https://provider.integration.invalid/authorize",
+            token_endpoint="https://provider.integration.invalid/token",
+            user_info_endpoint="https://provider.integration.invalid/profile",
+            client_id="fixture",
+            client_secret="fixture",
+            redirect_uri=f"{PUBLIC_ORIGIN}/oauth2/providers/{provider}/callback",
+            scope="profile",
+        )
+
+    class FakeProvider:
+        async def fetch_profile(self, provider, _config, code):
+            return OAuthProfile(provider, code, None, False, "Social fixture", None)
+
+    class CaptureMail:
+        async def send_email_verification_code(self, *, to: str, code: str) -> None:
+            email_codes[to] = code
+
+    codes = OidcAuthorizationCodeStore(redis)
+    service = OidcService(
+        database=lambda: database,
+        passwords=AsyncPasswordHasher(),
+        clients=OidcClientRegistry((client,)),
+        transactions=OidcAuthorizationTransactionStore(redis),
+        provider_states=OidcProviderStateStore(redis),
+        codes=codes,
+        access_tokens=OidcAccessTokenStore(redis),
+        id_tokens=OidcIdTokenSigner(
+            private_key=dotenv_values(ENV_FILE)["JWT_ACCESS_PRIVATE_KEY"],
+            key_id="fixture",
+            issuer=PUBLIC_ORIGIN,
+        ),
+        provider_config=provider_config,
+        oauth_client=FakeProvider,
+        redis=lambda: redis,
+        signup_mail=CaptureMail(),
+        signup_origin=PUBLIC_ORIGIN,
+        account_social_link_enabled=True,
+    )
+    plain = OidcRequestContext(ip_address=None, user_agent=None)
+
+    async def begin() -> AuthorizationStart:
+        start = await service.begin_authorization(
+            AuthorizationRequest(
+                client_id=client.client_id,
+                redirect_uri=redirect_uri,
+                response_type="code",
+                scopes=("openid",),
+                state="runtime-state",
+                nonce=None,
+                code_challenge=CHALLENGE,
+                code_challenge_method="S256",
+            ),
+            plain,
+        )
+        assert isinstance(start, AuthorizationStart)
+        return start
+
+    async def social(start: AuthorizationStart, provider: str, subject: str, context=plain):
+        provider_url = await service.provider_start(
+            transaction_id=start.transaction_id,
+            browser_binding=start.browser_binding,
+            provider=provider,
+        )
+        return await service.provider_callback(
+            provider=provider,
+            code=subject,
+            state=parse_qs(urlparse(provider_url).query)["state"][0],
+            browser_binding=start.browser_binding,
+            context=context,
+        )
+
+    def binding(start: AuthorizationStart) -> dict[str, str]:
+        return {
+            "transaction_id": start.transaction_id,
+            "browser_binding": start.browser_binding,
+            "csrf_token": start.csrf_token,
+        }
+
+    async def offer(start: AuthorizationStart, email: str) -> SocialEmailDuplicate:
+        challenge = await service.send_social_signup_email(**binding(start), email=email, use_code=True)
+        assert challenge is not None
+        token = await service.redeem_social_signup_email(
+            **binding(start), challenge=challenge, code=email_codes[email],
+        )
+        assert token is not None
+        proofs[email] = token
+        with pytest.raises(SocialEmailDuplicate) as blocked:
+            await service.confirm_social_signup(
+                **binding(start), token=proofs[email], context=plain
+            )
+        return blocked.value
+
+    async def authorized_user(result: object) -> str:
+        assert isinstance(result, AuthorizationResult)
+        assert result.redirect_url.startswith(f"{redirect_uri}?")
+        code = parse_qs(urlparse(result.redirect_url).query)["code"][0]
+        record = await codes.consume_for_client(code, client.client_id)
+        assert record is not None
+        return record.user_id
+
+    async def linked_owner(provider: str, subject: str) -> str | None:
+        async with database.connection() as connection:
+            return await identities.find_existing_social_user_id(
+                connection, provider=provider, provider_user_id=subject
+            )
+
+    try:
+        await redis.start()
+        async with database.engine.begin() as connection:
+            created = []
+            for email, subject in ((owner_email, "owner"), (other_email, "other")):
+                enrolled = await identities.enroll_verified_social_user(
+                    connection,
+                    profile=OAuthProfileRecord(
+                        "kakao", f"{unique}-{subject}", None, False, "Customer", None
+                    ),
+                    email=email,
+                    now=utc_now_ms(),
+                )
+                assert enrolled is not None and enrolled[1]
+                created.append(enrolled[0])
+        owner_id, other_id = created
+
+        # 1. Google signup with the owner's email is blocked and only offers sign-in-then-link.
+        start = await begin()
+        assert isinstance(await social(start, "google", f"{unique}-google"), SocialSignupRequired)
+        blocked = await offer(start, owner_email)
+        assert blocked.offer_link and blocked.status_code == 409
+        assert owner_email not in blocked.description
+        assert await linked_owner("google", f"{unique}-google") is None
+        link = await service.start_phone_link(
+            **binding(start), token=proofs[owner_email], context=plain
+        )
+        target = await service.phone_link_for_login(
+            start.transaction_id, start.browser_binding, link.cookie
+        )
+        assert target and target.endswith("@integration.invalid") and owner_email != target
+
+        # 2. Signing in to the owner account links Google to the same subject.
+        linked_context = OidcRequestContext(None, None, phone_link_token=link.cookie)
+        result = await social(start, "kakao", f"{unique}-owner", linked_context)
+        assert isinstance(result, AuthorizationResult) and result.clear_phone_link
+        assert await authorized_user(result) == owner_id
+        assert await linked_owner("google", f"{unique}-google") == owner_id
+        assert await authorized_user(await social(await begin(), "google", f"{unique}-google")) == (
+            owner_id
+        )
+
+        # 3. Signing in to a different account links nothing and leaves an explanation there.
+        start = await begin()
+        assert isinstance(await social(start, "naver", f"{unique}-naver"), SocialSignupRequired)
+        await offer(start, owner_email)
+        link = await service.start_phone_link(
+            **binding(start), token=proofs[owner_email], context=plain
+        )
+        wrong_context = OidcRequestContext(None, None, phone_link_token=link.cookie)
+        with pytest.raises(OidcServiceError) as failed:
+            await social(start, "kakao", f"{unique}-other", wrong_context)
+        assert failed.value.error == "social_email_link_failed"
+        assert await linked_owner("naver", f"{unique}-naver") is None
+        await service.cancel_email_link(link.cookie)
+        assert await authorized_user(await social(await begin(), "kakao", f"{unique}-other")) == other_id
+
+        # 4. With the switch off the same signup is blocked without any link offer.
+        service._account_social_link_enabled = False
+        start = await begin()
+        assert isinstance(await social(start, "naver", f"{unique}-naver2"), SocialSignupRequired)
+        assert not (await offer(start, owner_email)).offer_link
+        assert await linked_owner("naver", f"{unique}-naver2") is None
     finally:
         await redis.close()
         await database.close()

@@ -160,6 +160,7 @@ _SECURITY_HEADERS = {
     "x-permitted-cross-domain-policies": "none",
     "x-xss-protection": "0",
 }
+OIDC_SERVICE_FORM_HEADER = "x-wiseacct-internal-oidc-service-form"
 _ASSET_REDIRECT_MARKER = "x-wiseacct-internal-asset-redirect"
 _EXPRESS_JSON_LIMIT_BYTES = 100 * 1024
 # Compressed JSON can be slightly larger than its decoded form for incompressible input.
@@ -201,6 +202,8 @@ def _requires_no_store(path: str) -> bool:
         return True
     if candidate.startswith("/auth/"):
         return candidate != _PUBLIC_AUTH_HTML_PATH
+    if candidate.startswith("/oauth2/social-signup/"):
+        return True
     if candidate.startswith("/manage-api/"):
         return True
     return candidate.startswith("/admin/") and candidate != "/admin/dashboard"
@@ -757,12 +760,18 @@ class SecurityHeadersMiddleware:
                 asset_redirect = headers.get(_ASSET_REDIRECT_MARKER) == "1"
                 if asset_redirect:
                     del headers[_ASSET_REDIRECT_MARKER]
+                oidc_service_form = headers.get(OIDC_SERVICE_FORM_HEADER) == "1"
+                if oidc_service_form:
+                    del headers[OIDC_SERVICE_FORM_HEADER]
                 for name, value in _SECURITY_HEADERS.items():
                     if (
                         name == "content-security-policy"
                         and (
-                            scope.get("path") in {
-                                "/oauth2/login", "/oauth2/account", "/oauth2/social-signup/phone"
+                            oidc_service_form
+                            or scope.get("path") in {
+                                "/oauth2/login", "/oauth2/account",
+                                "/oauth2/social-signup/phone", "/oauth2/social-signup/code",
+                                "/oauth2/social-signup/link-email",
                             }
                             or (
                                 scope.get("path") == "/oauth2/social-signup/confirm"
@@ -799,7 +808,10 @@ class SecurityHeadersMiddleware:
                         and headers.get(name) == "origin"
                         and (
                             scope.get("path")
-                            in {"/oauth2/social-signup/confirm", "/oauth2/social-signup/email"}
+                            in {
+                                "/oauth2/social-signup/confirm", "/oauth2/social-signup/email",
+                                "/oauth2/social-signup/code",
+                            }
                             or scope.get("path")
                             in {
                                 "/oauth2/providers/google/callback",

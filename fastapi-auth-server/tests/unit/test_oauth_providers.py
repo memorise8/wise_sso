@@ -277,3 +277,17 @@ def test_explicit_callback_query_error_has_separate_mapping_type() -> None:
     assert error.code == "OAUTH_PROVIDER_ERROR"
     assert error.provider_error == "access_denied"
     assert error.description == "The user denied access"
+
+
+@pytest.mark.parametrize(("valid", "verified", "trusted"), [
+    (True, True, True), (False, True, False), (True, False, False), (True, None, False),
+])
+def test_kakao_signup_uses_both_email_verification_flags(valid, verified, trusted) -> None:
+    profile = normalize_profile("kakao", {
+        "id": "k",
+        "kakao_account": {
+            "email": "person@example.com", "is_email_valid": valid, "is_email_verified": verified,
+        },
+    })
+    assert profile.signup_email_verified is trusted
+    assert profile.email_verified is False

@@ -51,6 +51,7 @@ class VerificationTokenRecord:
 class VerificationAccepted:
     status: Literal["accepted"] = "accepted"
     mail_sent: bool = False
+    challenge: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

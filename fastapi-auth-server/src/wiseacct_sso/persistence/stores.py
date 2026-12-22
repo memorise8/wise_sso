@@ -30,6 +30,7 @@ from wiseacct_sso.domain.users import DomainError, UserType
 from wiseacct_sso.domain.users import UserStatus as DomainUserStatus
 from wiseacct_sso.persistence.models import (
     AuditLog,
+    CustomerPhone,
     EmailVerificationToken,
     PasswordCredential,
     PasswordResetToken,
@@ -719,6 +720,24 @@ class EmailVerificationStore:
         if lock:
             query = query.with_for_update()
         return await connection.scalar(query) == UserStatus.PENDING_EMAIL_VERIFICATION
+
+    async def cancel_pending_password_signup(
+        self, connection: AsyncConnection, *, user_id: str
+    ) -> bool:
+        deleted = await connection.scalar(
+            delete(User)
+            .where(
+                User.c.id == user_id,
+                User.c.userType == UserType.CUSTOMER,
+                User.c.status == UserStatus.PENDING_EMAIL_VERIFICATION,
+                User.c.emailVerified.is_(False),
+                exists().where(PasswordCredential.c.userId == User.c.id),
+                ~exists().where(SocialAccount.c.userId == User.c.id),
+                ~exists().where(CustomerPhone.c.userId == User.c.id),
+            )
+            .returning(User.c.id)
+        )
+        return deleted is not None
 
     async def confirm(
         self,
