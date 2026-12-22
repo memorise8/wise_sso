@@ -27,7 +27,11 @@ from wiseacct_sso.application.oidc import (
     AuthorizationResult,
     AuthorizationStart,
     FANTRA_CALLBACK,
+    PHONE_LINK_COOKIE,
+    PHONE_LINK_TTL_SECONDS,
     OidcRequestContext,
+    PhoneLinkStart,
+    PhoneSignupDuplicate,
     OidcService,
     OidcServiceError,
     SocialSignupRequired,
@@ -35,7 +39,11 @@ from wiseacct_sso.application.oidc import (
     TokenResponse,
     UserInfo,
 )
-from wiseacct_sso.application.phone_verification import PhoneVerificationError, PhoneView
+from wiseacct_sso.application.phone_verification import (
+    PhoneAlreadyRegistered,
+    PhoneVerificationError,
+    PhoneView,
+)
 from wiseacct_sso.application.service_clients import ServiceAuthError, ServiceClientAuth
 from wiseacct_sso.application.service_invitations import ServiceInvitationService
 from wiseacct_sso.application.service_password_change import ServicePasswordChangeService
@@ -169,6 +177,15 @@ class OidcSignupHttpService(Protocol):
         context: OidcRequestContext,
         phone_code: str | None = None,
     ) -> AuthorizationResult | PhoneView: ...
+
+    async def phone_link_for_login(
+        self, transaction_id: str, browser_binding: str, cookie: str
+    ) -> bool: ...
+
+    async def start_phone_link(
+        self, *, transaction_id: str, browser_binding: str, csrf_token: str, token: str,
+        context: OidcRequestContext,
+    ) -> PhoneLinkStart: ...
 
     async def social_signup_phone(
         self,
@@ -358,7 +375,14 @@ def build_oidc_app(
                 raise ParseError("missing transaction cookie")
         except ParseError:
             return _login_error_page("로그인 요청이 만료되었거나 올바르지 않습니다.", 400)
-        return _render_login(login_template, transaction, csrf, providers=providers)
+        cookie = request.cookies.get(PHONE_LINK_COOKIE)
+        phone_link = bool(
+            cookie and signup_service is not None
+            and await signup_service.phone_link_for_login(transaction, binding, cookie)
+        )
+        return _render_login(
+            login_template, transaction, csrf, providers=providers, phone_link=phone_link,
+        )
 
     @app.post("/oauth2/login", include_in_schema=False)
     async def password_login(request: Request) -> Response:
@@ -601,7 +625,7 @@ def build_oidc_app(
             if not binding or cookie_csrf != csrf:
                 raise ParseError("invalid signup browser binding")
             action = values["action"]
-            if action not in {"send", "resend", "verify"}:
+            if action not in {"send", "resend", "verify", "link"}:
                 raise ParseError("invalid signup phone action")
             arguments: _SignupPhoneContext = {
                 "transaction_id": transaction,
@@ -610,6 +634,14 @@ def build_oidc_app(
                 "token": token,
                 "context": _context(request),
             }
+            if action == "link":
+                start = await signup_service.start_phone_link(**arguments)
+                response = RedirectResponse(start.redirect_url, status_code=303)
+                response.set_cookie(
+                    PHONE_LINK_COOKIE, start.cookie, max_age=PHONE_LINK_TTL_SECONDS,
+                    secure=True, httponly=True, samesite="lax", path="/oauth2",
+                )
+                return response
             try:
                 if action in {"send", "resend"}:
                     view = await signup_service.social_signup_phone(
@@ -629,7 +661,9 @@ def build_oidc_app(
                 view = await signup_service.social_signup_phone(**arguments)
                 return _signup_phone_page(
                     transaction, csrf, token, view, message=str(error), status=error.status,
-                    code_error=action == "verify",
+                    code_error=action == "verify" and not isinstance(error, PhoneAlreadyRegistered),
+                    existing_login_url=login_url if isinstance(error, PhoneAlreadyRegistered) else None,
+                    offer_phone_link=isinstance(error, PhoneSignupDuplicate),
                 )
         except ParseError:
             return _account_error_page(
@@ -695,7 +729,15 @@ def build_oidc_app(
                 return _signup_phone_page(
                     None, None, token, view, message=str(error), status=error.status,
                     action_url=PASSWORD_SIGNUP_PHONE_PATH,
-                    code_error=request.method == "POST" and action == "verify",
+                    code_error=(
+                        request.method == "POST" and action == "verify"
+                        and not isinstance(error, PhoneAlreadyRegistered)
+                    ),
+                    existing_login_url=(
+                        ("https://fantra.co.kr/login"
+                         if origin == "https://auth.wiseaccounting.co.kr" else "/login")
+                        if isinstance(error, PhoneAlreadyRegistered) else None
+                    ),
                 )
             if isinstance(result, PhoneView):
                 resent = request.method == "POST" and action == "resend"
@@ -808,7 +850,8 @@ def build_oidc_app(
                 phone_registered = phone.registered is not None
                 phone_view = phone
                 phone_section = _phone_section(
-                    phone_csrf, phone, message=message, code_error=code_error
+                    phone_csrf, phone, message=message, code_error=code_error,
+                    phone_required=account.phone_required,
                 )
         welcome_note = ""
         continue_form = ""
@@ -1197,7 +1240,10 @@ def _context(request: Request) -> OidcRequestContext:
             user_agent = None
         else:
             user_agent = user_agent.strip()[:512] or None
-    return OidcRequestContext(address, user_agent, request.cookies.get(SSO_COOKIE_NAME))
+    return OidcRequestContext(
+        address, user_agent, request.cookies.get(SSO_COOKIE_NAME),
+        request.cookies.get(PHONE_LINK_COOKIE),
+    )
 
 
 def _require_origin(request: Request, public_origin: str) -> None:
@@ -1207,6 +1253,10 @@ def _require_origin(request: Request, public_origin: str) -> None:
 
 
 def _set_session_cookie(response: Response, result: AuthorizationResult) -> None:
+    if result.clear_phone_link:
+        response.delete_cookie(
+            PHONE_LINK_COOKIE, path="/oauth2", secure=True, httponly=True, samesite="lax",
+        )
     if result.session_token is not None:
         response.set_cookie(
             SSO_COOKIE_NAME,
@@ -1281,10 +1331,16 @@ def _render_login(
     providers: tuple[OAuthProvider, ...],
     error: str | None = None,
     status_code: int = 200,
+    phone_link: bool = False,
 ) -> HTMLResponse:
     error_block = (
         "" if error is None else f'<p class="oidc-error" role="alert">{html.escape(error)}</p>'
     )
+    if phone_link:
+        error_block += (
+            '<p class="notice" role="status">'
+            "기존 계정으로 로그인하면 방금 사용한 소셜 계정이 연결됩니다.</p>"
+        )
     provider_links = "".join(
         f'<a class="google-button social-{provider}" href="/oauth2/providers/{provider}/start'
         f'?transaction={quote(transaction, safe="")}">'
@@ -1450,10 +1506,11 @@ def _phone_steps(
         if view.lab_code else ""
     )
     return (
-        '<details class="sent-to"><summary>'
-        f'<span><strong>{html.escape(view.pending)}</strong>로 보냈습니다</span>'
-        f'<span class="sent-to-change">번호 바꾸기</span></summary>{send}</details>'
-        f"{lab}{notice}"
+        f"{notice}{send}"
+        '<p class="field-hint">'
+        f'<strong>{html.escape(view.pending)}</strong>로 보낸 인증번호를 입력해 주세요.'
+        "</p>"
+        f"{lab}"
         + form(
             "verify",
             f'<label><span class="label-row"><span>인증번호 6자리</span>{timer}</span>'
@@ -1481,6 +1538,8 @@ def _signup_phone_page(
     code_error: bool = False,
     status: int = 200,
     action_url: str = "/oauth2/social-signup/phone",
+    existing_login_url: str | None = None,
+    offer_phone_link: bool = False,
 ) -> HTMLResponse:
     fields = "".join(
         f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
@@ -1491,6 +1550,18 @@ def _signup_phone_page(
         action_url, lambda: fields, view, verify_label="인증하고 가입 완료",
         message=message, message_tone=message_tone, code_error=code_error,
     )
+    existing_login = (
+        f'<p><a href="{html.escape(existing_login_url, quote=True)}">'
+        "기존 계정으로 로그인</a></p>"
+        if existing_login_url else ""
+    )
+    if offer_phone_link:
+        existing_login = (
+            '<p>기존 계정으로 로그인하면 방금 사용한 소셜 계정이 연결됩니다.</p>'
+            f'<form class="auth-form" method="post" action="{html.escape(action_url, quote=True)}">'
+            f'{fields}<input type="hidden" name="action" value="link">'
+            '<button class="secondary-button" type="submit">기존 계정으로 로그인</button></form>'
+        )
     return HTMLResponse(
         '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -1500,7 +1571,7 @@ def _signup_phone_page(
         '<p class="step-label">회원가입 마지막 단계</p>'
         '<div class="heading-group"><h1 id="auth-title">휴대전화 인증</h1>'
         "<p>가입을 마치려면 본인 휴대전화로 인증해 주세요.</p></div>"
-        f"{steps}"
+        f"{steps}{existing_login}"
         '<p class="fine-print">휴대전화 번호는 본인 확인과 계정 보호에만 사용합니다.</p>'
         "</section></main></body></html>",
         status_code=status,
@@ -1566,7 +1637,7 @@ def _phone_notice_page(
 
 def _phone_section(
     csrf: str, view: PhoneView, *, message: str = "", code_error: bool = False,
-    now: int | None = None,
+    now: int | None = None, phone_required: bool = False,
 ) -> str:
     now = int(time.time()) if now is None else now
     form_url = "/oauth2/account/phone"
@@ -1624,9 +1695,8 @@ def _phone_section(
         prefix = "새 번호 " if view.registered else ""
         content.extend((
             '<div class="account-phone-step">',
-            '<details class="account-phone-sent"><summary>'
-            f'<span>{prefix}<strong>{html.escape(view.pending)}</strong>로 보냈습니다</span>'
-            f'<span class="account-phone-change">번호 바꾸기</span></summary>{send}</details>',
+            send,
+            f'<p class="panel-lead">{prefix}<strong>{html.escape(view.pending)}</strong>로 보냈습니다.</p>',
             f'<p class="account-inbox">랩 수신함 <code>{html.escape(view.lab_code)}</code></p>'
             if view.lab_code else "",
             form(
@@ -1649,7 +1719,11 @@ def _phone_section(
         )
     else:
         content.append(send)
-    if view.registered and view.verified_at:
+    if view.registered and phone_required:
+        content.append(
+            '<p class="panel-lead">휴대전화 번호는 필수입니다. 새 번호를 인증해 변경해 주세요.</p>'
+        )
+    if view.registered and view.verified_at and not phone_required:
         content.extend((
             '<details class="account-phone-delete"><summary>등록 번호 삭제</summary>',
             '<p class="panel-lead">등록한 번호와 마지막 인증 시각을 삭제할까요?</p>',

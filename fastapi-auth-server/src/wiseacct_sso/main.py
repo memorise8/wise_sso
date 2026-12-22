@@ -66,6 +66,7 @@ from wiseacct_sso.oidc_runtime import (
     oidc_form_action_sources,
     oidc_provider_config_for,
 )
+from wiseacct_sso.persistence.stores import DEFAULT_ROLE, DefaultRole
 from wiseacct_sso.persistence.database import Database
 
 ReadinessCheck = Callable[[], bool | Awaitable[bool]]
@@ -236,6 +237,10 @@ def create_runtime_app() -> FastAPI:
     frontend_origin = _frontend_origin(settings.frontend_redirect_url)
     mail_service = create_mail_service(settings)
     token_codec = JwtTokenCodec.from_settings(settings)
+    signup_phone_required = settings.phone_signup_required or settings.lab_signup_phone_required
+    signup_role = (
+        DefaultRole("lab-customer", "user") if settings.lab_signup_phone_required else DEFAULT_ROLE
+    )
     phone_secret = settings.phone_verification_secret or settings.lab_phone_secret
     phone_sens = settings.phone_sens or settings.lab_phone_sens
     phone_verification = (
@@ -259,14 +264,15 @@ def create_runtime_app() -> FastAPI:
         mail=mail_service,
         verification_url_base=(
             f"{settings.oidc_public_origin}/verify-email"
-            if settings.phone_signup_required else f"{frontend_origin}/verify-email"
+            if signup_phone_required else f"{frontend_origin}/verify-email"
         ),
         password_reset_url_base=f"{frontend_origin}/password-reset",
         auth_clients=settings.auth_clients,
         provider_config=lambda provider: provider_config_for(settings, provider),
         oauth_client=None,
-        signup_phone=phone_verification if settings.phone_signup_required else None,
+        signup_phone=phone_verification if signup_phone_required else None,
         signup_origin=settings.oidc_public_origin or "",
+        signup_role=signup_role,
     )
     phase6_services = Phase6AdminService(database=runtime_database, tokens=token_codec)
     oidc_app: ASGIApp | None = None
@@ -289,7 +295,7 @@ def create_runtime_app() -> FastAPI:
             redis=runtime_redis,
             signup_mail=mail_service,
             signup_origin=settings.oidc_public_origin,
-            signup_phone_required=settings.phone_signup_required,
+            signup_phone_required=signup_phone_required,
             phone_verification=phone_verification,
         )
         invitation_service = EmployeeInvitationService(
@@ -306,7 +312,7 @@ def create_runtime_app() -> FastAPI:
             service=oidc_service,
             portal_service=oidc_service,
             signup_service=oidc_service,
-            password_signup_service=phase5_services if settings.phone_signup_required else None,
+            password_signup_service=phase5_services if signup_phone_required else None,
             account_service=oidc_service,
             admin_services=phase6_services,
             invitation_service=invitation_service,

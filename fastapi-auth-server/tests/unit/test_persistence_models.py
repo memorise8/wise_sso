@@ -31,7 +31,7 @@ EXPECTED_TABLES = {
     "UserRole",
 }
 EXPECTED_COLUMNS = {
-    "CustomerPhone": ("userId", "encryptedNumber", "verifiedAt"),
+    "CustomerPhone": ("userId", "encryptedNumber", "verifiedAt", "numberTag"),
     "User": (
         "id",
         "ssoSessionVersion",

@@ -23,6 +23,8 @@ from wiseacct_sso.application.oidc import (
     AuthorizationResult,
     AuthorizationStart,
     OidcRequestContext,
+    PhoneLinkStart,
+    PhoneSignupDuplicate,
     OidcService,
     OidcServiceError,
     SocialSignupRequired,
@@ -30,7 +32,7 @@ from wiseacct_sso.application.oidc import (
     TokenResponse,
     UserInfo,
 )
-from wiseacct_sso.application.phone_verification import PhoneView
+from wiseacct_sso.application.phone_verification import PhoneAlreadyRegistered, PhoneView
 from wiseacct_sso.domain.oauth import OAuthProvider
 
 PUBLIC_ORIGIN = "https://sso.example.test"
@@ -906,10 +908,8 @@ def test_password_signup_phone_form_continues_after_sms() -> None:
     issued = client.post(path, data=send, headers={"origin": origin})
     assert "010-****-5678" in issued.text
     assert "인증하고 가입 완료" in issued.text
-    assert '<details class="sent-to"><summary>' in issued.text
-    assert '<span class="sent-to-change">번호 바꾸기</span></summary>' in issued.text
-    # The number form is folded inside the "번호 바꾸기" details; the code form follows it.
-    assert issued.text.index("</details>") < issued.text.index('autocomplete="one-time-code"')
+    assert "<details" not in issued.text
+    assert issued.text.index('autocomplete="tel"') < issued.text.index('autocomplete="one-time-code"')
     assert "인증번호를 다시 보냈습니다." not in issued.text
     resent = client.post(
         path, data={"token": "email-proof", "action": "resend"}, headers={"origin": origin}
@@ -933,12 +933,23 @@ def test_signup_phone_form_requires_bound_browser_and_returns_oidc_code_after_ve
         ) -> AuthorizationResult | PhoneView:
             if kwargs.get("phone_code") is None:
                 return PhoneView(sends_sms=True)
+            if kwargs["phone_code"] == "111111":
+                raise PhoneSignupDuplicate(PhoneAlreadyRegistered("existing-customer"))
             assert kwargs["phone_code"] == "654321"
             return AuthorizationResult("https://client.example.test/callback?code=signup-complete")
 
         async def social_signup_phone(self, **kwargs: object) -> PhoneView:
-            assert kwargs["number"] == "010-0000-0003"
-            return PhoneView(pending="010-****-0003", sends_sms=True)
+            assert kwargs["token"] == "email-proof"
+            number = kwargs.get("number")
+            if number is None:
+                return PhoneView(sends_sms=True)
+            assert number in ("010-0000-0003", "010-0000-0004")
+            return PhoneView(pending=f"010-****-{str(number)[-4:]}", sends_sms=True)
+
+        async def start_phone_link(self, **kwargs: object) -> PhoneLinkStart:
+            assert kwargs["browser_binding"] == "binding-1"
+            assert kwargs["token"] == "email-proof"
+            return PhoneLinkStart(f"/oauth2/login?transaction={TRANSACTION}", "L" * 43)
 
     service = SignupService()
     app = build_oidc_app(service=service, signup_service=service, public_origin=PUBLIC_ORIGIN)
@@ -963,6 +974,27 @@ def test_signup_phone_form_requires_bound_browser_and_returns_oidc_code_after_ve
     sent = client.post(path, data=send, headers=headers)
     assert sent.status_code == 200 and sent.headers["referrer-policy"] == "same-origin"
     assert "랩 수신함" not in sent.text
+    duplicate = client.post(
+        path, data={**form, "action": "verify", "value": "111111"}, headers=headers
+    )
+    assert duplicate.status_code == 409
+    assert "기존 계정으로 로그인" in duplicate.text
+    assert 'autocomplete="tel"' in duplicate.text
+    assert 'value="email-proof"' in duplicate.text
+    assert 'autocomplete="one-time-code"' not in duplicate.text
+    assert "existing-customer" not in duplicate.text
+    assert 'name="action" value="link"' in duplicate.text
+    assert "wa_phone_link" not in duplicate.cookies
+    link = {**form, "action": "link"}
+    assert client.post(path, data=link).status_code == 400
+    started = client.post(path, data=link, headers=headers)
+    assert started.status_code == 303
+    assert started.headers["location"] == f"/oauth2/login?transaction={TRANSACTION}"
+    cookie = started.headers["set-cookie"]
+    assert "wa_phone_link=" in cookie and "HttpOnly" in cookie and "Secure" in cookie
+    assert "Path=/oauth2" in cookie
+    retry = client.post(path, data={**send, "value": "010-0000-0004"}, headers=headers)
+    assert retry.status_code == 200 and "010-****-0004" in retry.text
     done = client.post(
         path, data={**form, "action": "verify", "value": "654321"}, headers=headers
     )
@@ -1028,7 +1060,7 @@ def test_phone_steps_show_one_step_with_countdowns_and_marked_code_errors() -> N
     assert 'aria-invalid="true" aria-describedby="phone-message"' in page
     assert 'data-tone="error" role="alert" id="phone-message"' in page
     assert "랩 수신함 <code>123456</code>" in page
-    assert page.count('name="action" value="send"') == 1  # folded under "번호 바꾸기"
+    assert page.count('name="action" value="send"') == 1
 
     sent = _phone_steps("/p", hidden, pending, verify_label="확인", message="오류", now=1_000_000)
     assert "aria-invalid" not in sent
@@ -1036,3 +1068,10 @@ def test_phone_steps_show_one_step_with_countdowns_and_marked_code_errors() -> N
     card = _phone_section("c", pending, now=1_000_000)
     assert "인증하고 등록" in card and 'data-phone-resend="60"' in card
     assert "등록된 번호가 없습니다." not in card
+
+    registered = PhoneView(registered="010-****-0003", verified_at=datetime.now(UTC))
+    required = _phone_section("c", registered, phone_required=True)
+    assert "휴대전화 번호는 필수입니다" in required
+    assert "번호 변경" in required
+    assert 'value="remove"' not in required
+    assert 'value="remove"' in _phone_section("c", registered)

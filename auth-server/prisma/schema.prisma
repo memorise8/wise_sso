@@ -56,7 +56,10 @@ model CustomerPhone {
   userId          String   @id
   encryptedNumber String
   verifiedAt      DateTime
+  numberTag       String?
   user            User     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([numberTag], map: "CustomerPhone_numberTag_idx")
 }
 
 model PasswordCredential {
