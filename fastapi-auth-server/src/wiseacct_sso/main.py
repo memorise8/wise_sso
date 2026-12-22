@@ -11,7 +11,6 @@ from fastapi import FastAPI
 from sqlalchemy.engine import make_url
 from starlette.types import ASGIApp
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
-
 from wiseacct_sso import __version__
 from wiseacct_sso.api.dependencies import Phase4Services, Phase6Services
 from wiseacct_sso.api.errors import ExpressJsonResponse, install_error_handlers
@@ -42,18 +41,26 @@ from wiseacct_sso.application.oidc import OidcService
 from wiseacct_sso.application.phone_verification import PhoneVerification
 from wiseacct_sso.application.service_clients import ServiceClientAuth
 from wiseacct_sso.application.service_invitations import ServiceInvitationService
-from wiseacct_sso.application.service_password_change import ServicePasswordChangeService
+from wiseacct_sso.application.service_password_change import (
+    ServicePasswordChangeService,
+)
 from wiseacct_sso.config import Settings, get_settings
 from wiseacct_sso.domain.auth import PasswordPolicy
 from wiseacct_sso.domain.oauth import OAUTH_PROVIDERS
 from wiseacct_sso.infrastructure.mail import create_mail_service
-from wiseacct_sso.infrastructure.oauth_providers import OAuthProviderClient, provider_config_for
+from wiseacct_sso.infrastructure.oauth_providers import (
+    OAuthProviderClient,
+    provider_config_for,
+)
 from wiseacct_sso.infrastructure.oidc_state import (
     OidcAuthorizationCodeStore,
     OidcAuthorizationTransactionStore,
     OidcProviderStateStore,
 )
-from wiseacct_sso.infrastructure.oidc_tokens import OidcAccessTokenStore, OidcIdTokenSigner
+from wiseacct_sso.infrastructure.oidc_tokens import (
+    OidcAccessTokenStore,
+    OidcIdTokenSigner,
+)
 from wiseacct_sso.infrastructure.redis import RedisOptions, RedisStateStore
 from wiseacct_sso.infrastructure.security import AsyncPasswordHasher, JwtTokenCodec
 from wiseacct_sso.infrastructure.sens_sms import SensSmsSender
@@ -66,8 +73,8 @@ from wiseacct_sso.oidc_runtime import (
     oidc_form_action_sources,
     oidc_provider_config_for,
 )
-from wiseacct_sso.persistence.stores import DEFAULT_ROLE, DefaultRole
 from wiseacct_sso.persistence.database import Database
+from wiseacct_sso.persistence.stores import DEFAULT_ROLE, DefaultRole
 
 ReadinessCheck = Callable[[], bool | Awaitable[bool]]
 _STATIC_ROOT = Path(__file__).with_name("static")

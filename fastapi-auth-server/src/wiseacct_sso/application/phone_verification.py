@@ -13,7 +13,6 @@ from cryptography.fernet import Fernet
 from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection
-
 from wiseacct_sso.domain.users import UserType
 from wiseacct_sso.infrastructure.redis import RedisStateStore
 from wiseacct_sso.infrastructure.sens_sms import SensSmsError, SensSmsSender
@@ -331,7 +330,10 @@ class PhoneVerification:
         methods = [label for provider, label in labels.items() if provider in providers]
         if owner.emailVerified and owner.email and await connection.scalar(
             select(PasswordCredential.c.id)
-            .where(PasswordCredential.c.userId == owner_user_id, PasswordCredential.c.email == owner.email)
+            .where(
+                PasswordCredential.c.userId == owner_user_id,
+                PasswordCredential.c.email == owner.email,
+            )
             .limit(1)
         ) is not None:
             methods.insert(0, "비밀번호")
