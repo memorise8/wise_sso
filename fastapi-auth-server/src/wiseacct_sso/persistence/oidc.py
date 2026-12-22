@@ -21,6 +21,7 @@ from wiseacct_sso.persistence.models import (
 )
 from wiseacct_sso.persistence.stores import (
     DEFAULT_ROLE,
+    DefaultRole,
     OAuthIdentityStore,
     OAuthProfileRecord,
     RoleAssignment,
@@ -161,6 +162,7 @@ class OidcIdentityStore:
         profile: OAuthProfileRecord,
         email: str,
         now: datetime,
+        signup_role: DefaultRole = DEFAULT_ROLE,
     ) -> tuple[str, bool] | None:
         # Serialize competing confirmations for the same email, including first signup.
         await connection.execute(
@@ -181,7 +183,9 @@ class OidcIdentityStore:
         if credential_owner is not None and credential_owner != owner:
             return None
         if linked is not None:
-            user = await self.can_verify_social_email(connection, user_id=linked, now=now)
+            user = await self.can_verify_social_email(
+                connection, user_id=linked, now=now, signup_role=signup_role
+            )
             if user is None or owner not in (None, linked) or user.email not in (None, email):
                 return None
             await connection.execute(
@@ -201,7 +205,7 @@ class OidcIdentityStore:
                     profile.name,
                     profile.profile_url,
                 ),
-                default_role=DEFAULT_ROLE,
+                default_role=signup_role,
                 now=now,
             )
             if created.email != email:
@@ -215,7 +219,7 @@ class OidcIdentityStore:
             or user.status is not UserStatus.ACTIVE
             or user.email != email
             or any(role.name in {"admin", "viewer"} for role in user.roles)
-            or ("fantra", "user") not in {(role.service_key, role.name) for role in user.roles}
+            or (signup_role.service_key, signup_role.name) not in {(role.service_key, role.name) for role in user.roles}
             or (user.account_expires_at is not None and user.account_expires_at <= now)
         ):
             return None
@@ -234,7 +238,8 @@ class OidcIdentityStore:
         return user.id, False
 
     async def can_verify_social_email(
-        self, connection: AsyncConnection, *, user_id: str, now: datetime
+        self, connection: AsyncConnection, *, user_id: str, now: datetime,
+        signup_role: DefaultRole = DEFAULT_ROLE
     ) -> OidcUserRecord | None:
         user = await self.lock_user(connection, user_id=user_id)
         if (
@@ -243,7 +248,7 @@ class OidcIdentityStore:
             or user.email_verified
             or user.status is not UserStatus.ACTIVE
             or (user.account_expires_at is not None and user.account_expires_at <= now)
-            or {(role.service_key, role.name) for role in user.roles} != {("fantra", "user")}
+            or {(role.service_key, role.name) for role in user.roles} != {(signup_role.service_key, signup_role.name)}
         ):
             return None
         password = await connection.execute(

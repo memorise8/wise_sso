@@ -495,6 +495,9 @@ class Settings(BaseSettings):
         default=None, pattern=r"^[0-9a-f]{64}$",
         validation_alias="LAB_PHONE_SECRET", repr=False,
     )
+    lab_signup_phone_required: bool = Field(
+        default=False, validation_alias="LAB_SIGNUP_PHONE_REQUIRED"
+    )
     lab_phone_sens: SensSmsSettings | None = Field(
         default=None, validation_alias="LAB_PHONE_SENS_JSON", repr=False
     )
@@ -676,6 +679,20 @@ class Settings(BaseSettings):
             }
         ):
             raise ValueError("Lab phone verification requires the Wise Lab OIDC origin")
+        lab_signup = next(
+            (client for client in self.oidc_clients
+             if client.allow_social_signup and client.client_id == "lab-customer"),
+            None,
+        )
+        if lab_signup is not None and (
+            self.node_env == "production"
+            or self.oidc_public_origin not in {
+                "https://localhost:4444", "https://auth-lab.wiseaccounting.co.kr",
+            }
+        ):
+            raise ValueError("lab-customer social signup requires the Wise Lab OIDC origin")
+        if self.lab_signup_phone_required and (self.lab_phone_secret is None or lab_signup is None):
+            raise ValueError("Lab signup requires Lab phone verification and lab-customer social signup")
         if self.phone_signup_required and (
             self.phone_sens is None or self.phone_verification_secret is None
         ):

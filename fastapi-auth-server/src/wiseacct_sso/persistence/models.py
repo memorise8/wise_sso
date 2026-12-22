@@ -94,7 +94,9 @@ CustomerPhone = Table(
     ),
     Column("encryptedNumber", Text, nullable=False),
     Column("verifiedAt", timestamp_ms, nullable=False),
+    Column("numberTag", Text),
     PrimaryKeyConstraint("userId", name="CustomerPhone_pkey"),
+    Index("CustomerPhone_numberTag_idx", "numberTag"),
 )
 
 PasswordCredential = Table(

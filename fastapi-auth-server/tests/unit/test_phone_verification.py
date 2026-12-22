@@ -3,8 +3,15 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from wiseacct_sso.application.phone_verification import PhoneVerification, PhoneVerificationError
+from wiseacct_sso.application.phone_verification import (
+    PhoneAlreadyRegistered,
+    PhoneVerification,
+    PhoneVerificationError,
+    mask_email,
+)
+from wiseacct_sso.domain.users import UserType
 from wiseacct_sso.infrastructure.redis import RedisStateStore
+from wiseacct_sso.persistence.models import UserStatus
 
 
 def _redis() -> AsyncMock:
@@ -182,3 +189,94 @@ def test_sens_uses_browser_number_and_hides_inbox(monkeypatch) -> None:
         assert json.loads(requests[-1].content)["messages"] == [{"to": "01023456789"}]
 
     asyncio.run(run())
+
+
+def test_customer_phone_lookup_tag_normalizes_equivalent_numbers() -> None:
+    phone = PhoneVerification("ab" * 32)
+    tag = phone.lookup_tag("010-0000-0003")
+    assert tag == phone.lookup_tag("+82 10 0000 0003")
+    assert tag != phone.lookup_tag("010-0000-0004")
+    assert len(tag) == 64
+
+
+def test_verified_customer_phone_blocks_other_customer_before_write() -> None:
+    async def run() -> None:
+        phone = PhoneVerification("ab" * 32)
+        connection = AsyncMock()
+        connection.scalar.side_effect = [UserType.CUSTOMER, "credential"]
+        query_result = Mock()
+        query_result.scalars.return_value.all.return_value = ["other-customer"]
+        owner = Mock()
+        owner.one_or_none.return_value = Mock(
+            email="customer@example.test", emailVerified=True, status=UserStatus.ACTIVE,
+        )
+        providers = Mock()
+        providers.scalars.return_value.all.return_value = ["kakao", "kakao", "other"]
+        connection.execute.side_effect = [Mock(), query_result, owner, providers]
+
+        with pytest.raises(PhoneAlreadyRegistered) as result:
+            await phone.save_verified(connection, "signup", "010-0000-0003")
+
+        assert result.value.owner_user_id == "other-customer"
+        assert "cu***@example.test" in str(result.value)
+        assert "기존 로그인 방법 비밀번호, 카카오" in str(result.value)
+        assert "customer@example.test" not in str(result.value)
+        lock, lookup, owner_query, provider_query = connection.execute.await_args_list
+        assert "other-customer" in owner_query.args[0].compile().params.values()
+        assert "other-customer" in provider_query.args[0].compile().params.values()
+        assert "pg_advisory_xact_lock" in str(lock.args[0])
+        query = lookup.args[0]
+        assert '"User"."userType"' in str(query)
+        assert '"User".status !=' in str(query)
+        assert "signup" in query.compile().params.values()
+
+    asyncio.run(run())
+
+
+def test_verified_employee_phone_does_not_claim_customer_number() -> None:
+    async def run() -> None:
+        phone = PhoneVerification("ab" * 32)
+        connection = AsyncMock()
+        connection.scalar.return_value = UserType.EMPLOYEE
+
+        await phone.save_verified(connection, "employee", "010-0000-0003")
+
+        connection.execute.assert_awaited_once()
+        statement = connection.execute.await_args.args[0]
+        assert statement.compile().params["numberTag"] is None
+
+    asyncio.run(run())
+
+
+def test_verified_customer_phone_saves_tag_after_lock_and_lookup() -> None:
+    async def run() -> None:
+        phone = PhoneVerification("ab" * 32)
+        connection = AsyncMock()
+        connection.scalar.return_value = UserType.CUSTOMER
+        rows = Mock()
+        rows.scalars.return_value.all.return_value = []
+        connection.execute.return_value = rows
+
+        await phone.save_verified(connection, "customer", "010-0000-0003")
+
+        lock, lookup, upsert = connection.execute.await_args_list
+        tag = phone.lookup_tag("010-0000-0003")
+        assert lock.args[1] == {"number_tag": tag}
+        assert tag in lookup.args[0].compile().params.values()
+        assert upsert.args[0].compile().params["numberTag"] == tag
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("email", "masked"),
+    [
+        ("hong@example.test", "ho***@example.test"),
+        ("ab@example.test", "a***@example.test"),
+        ("a@example.test", "***@example.test"),
+        (None, None),
+        ("invalid", None),
+    ],
+)
+def test_mask_duplicate_account_email(email: str | None, masked: str | None) -> None:
+    assert mask_email(email) == masked
