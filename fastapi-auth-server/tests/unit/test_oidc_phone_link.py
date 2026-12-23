@@ -114,7 +114,7 @@ async def test_phone_link_cookie_consumed_only_after_commit(commit_fails: bool) 
     service._clock_ms = lambda: 0
     service._sessions = None
     service._signup_phone_required = False
-    service._client = Mock(return_value=Mock(allow_social_signup=True))
+    service._client = AsyncMock(return_value=Mock(allow_social_signup=True))
     service._eligible_identity = Mock(return_value=(None, None))
     service._identities = Mock(lock_user=AsyncMock(
         return_value=Mock(user_type="CUSTOMER", session_version=0)
@@ -188,7 +188,7 @@ async def test_email_duplicate_link_requires_matching_authenticated_account(
     })
     service._redis = lambda: Mock()
     service._account_social_link_enabled = True
-    service._signup_role_for_client = Mock()
+    service._signup_role_for_client = AsyncMock()
     service._identities = Mock(
         email_owner_for_social_signup=AsyncMock(return_value=(email_owner, True)),
         link_social_provider_status=AsyncMock(return_value="linked" if can_link else "provider_taken"),

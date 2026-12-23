@@ -21,6 +21,7 @@ import pytest
 from dotenv import dotenv_values
 from sqlalchemy import delete, func, insert, select, update
 
+from wiseacct_sso.application.admin import Phase6AdminService
 from wiseacct_sso.application.oidc import (
     AuthorizationRequest,
     AuthorizationResult,
@@ -31,7 +32,10 @@ from wiseacct_sso.application.oidc import (
     SocialEmailDuplicate,
     SocialSignupRequired,
 )
+from wiseacct_sso.application.oidc_policy_resolver import OidcPolicyResolver
 from wiseacct_sso.domain.oauth import OAuthProfile
+from wiseacct_sso.domain.oidc_policy_changes import EditableOidcPolicy
+from wiseacct_sso.domain.users import DomainError
 from wiseacct_sso.infrastructure.oauth_providers import OAuthProviderConfig
 from wiseacct_sso.infrastructure.oidc_state import (
     OidcAuthorizationCodeStore,
@@ -56,6 +60,7 @@ from wiseacct_sso.persistence.models import (
     utc_now_ms,
 )
 from wiseacct_sso.persistence.oidc import OidcIdentityStore, SocialEmailAlreadyRegistered
+from wiseacct_sso.persistence.oidc_policy_changes import register_policy
 from wiseacct_sso.persistence.stores import OAuthProfileRecord
 
 ENABLED = os.getenv("WISEACCT_OIDC_RUNTIME_INTEGRATION") == "1"
@@ -155,6 +160,8 @@ def _runtime_environment(profile: OidcRuntimeProfile) -> dict[str, str]:
     environment.update(
         {
             "PATH": os.environ.get("PATH", ""),
+            # The server must import this checkout's source, as the test process does.
+            "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
             "NODE_ENV": "test",
             "DATABASE_URL": DATABASE_URL,
             "REDIS_URL": REDIS_URL,
@@ -457,6 +464,18 @@ async def test_oidc_password_code_token_userinfo_and_revocation_runtime(
             )
             gitlab_denied_logins.append((denied_email, expected_status))
 
+    # As in a deployment, register the access policy before the server starts.
+    environment = _runtime_environment(profile)
+    async with database.engine.begin() as connection:
+        for item in json.loads(environment["OIDC_CLIENTS_JSON"]):
+            client_policy = OidcClientPolicy.model_validate(item)
+            await register_policy(
+                connection,
+                client_id=client_policy.client_id,
+                policy=EditableOidcPolicy.from_client(client_policy),
+                now=utc_now_ms(),
+            )
+
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
@@ -472,7 +491,7 @@ async def test_oidc_password_code_token_userinfo_and_revocation_runtime(
         "--no-proxy-headers",
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=_runtime_environment(profile),
+        env=environment,
     )
     observed_tokens: list[str] = []
     try:
@@ -1301,6 +1320,152 @@ async def test_social_signup_on_existing_email_links_only_after_signing_in() -> 
         assert isinstance(await social(start, "naver", f"{unique}-naver2"), SocialSignupRequired)
         assert not (await offer(start, owner_email)).offer_link
         assert await linked_owner("naver", f"{unique}-naver2") is None
+    finally:
+        await redis.close()
+        await database.close()
+
+
+async def test_approved_db_policy_gates_authorization_after_initial_registration() -> None:
+    """Login fails closed until the policy is registered; an approved change applies at once."""
+    database = Database(DATABASE_URL)
+    redis = RedisStateStore.from_options(RedisOptions(url=REDIS_URL))
+    unique = uuid4().hex
+    client = OidcClientPolicy.model_validate(
+        {
+            "clientId": f"policy-runtime-{unique[:12]}",
+            "redirectUris": ["https://policy.integration.invalid/callback"],
+            "clientSecretHash": CLIENT_SECRET_HASH,
+            "allowedUserTypes": ["EMPLOYEE"],
+            "requiredRoles": [{"serviceKey": "agent-hub", "name": "user"}],
+            "groupsServiceKeys": ["agent-hub"],
+            "requirePkce": True,
+        }
+    )
+    service = OidcService(
+        database=lambda: database,
+        passwords=AsyncPasswordHasher(),
+        clients=OidcClientRegistry((client,)),
+        policy_resolver=OidcPolicyResolver(database=lambda: database),
+        transactions=OidcAuthorizationTransactionStore(redis),
+        provider_states=OidcProviderStateStore(redis),
+        codes=OidcAuthorizationCodeStore(redis),
+        access_tokens=OidcAccessTokenStore(redis),
+        id_tokens=OidcIdTokenSigner(
+            private_key=dotenv_values(ENV_FILE)["JWT_ACCESS_PRIVATE_KEY"],
+            key_id="fixture",
+            issuer=PUBLIC_ORIGIN,
+        ),
+    )
+    policies = Phase6AdminService(
+        database=lambda: database, tokens=None  # type: ignore[arg-type]
+    ).oidc_policy_change_service(client_ids=(client.client_id,))
+    now = utc_now_ms()
+    admins = (f"policy-admin-a-{unique}", f"policy-admin-b-{unique}")
+    async with database.engine.begin() as connection:
+        admin_role = await connection.scalar(
+            select(Role.c.id).where(Role.c.serviceKey == "sso", Role.c.name == "admin")
+        )
+        if admin_role is None:
+            admin_role = f"policy-sso-admin-{unique}"
+            await connection.execute(
+                insert(Role).values(id=admin_role, serviceKey="sso", name="admin")
+            )
+        for admin_id in admins:
+            await connection.execute(
+                insert(User).values(
+                    id=admin_id,
+                    email=f"{admin_id}@integration.invalid",
+                    name="Policy Admin",
+                    userType="EMPLOYEE",
+                    status=UserStatus.ACTIVE,
+                    emailVerified=True,
+                    createdAt=now,
+                    updatedAt=now,
+                )
+            )
+            await connection.execute(
+                insert(UserRole).values(id=f"ur-{admin_id}", userId=admin_id, roleId=admin_role)
+            )
+
+    async def begin() -> AuthorizationStart | AuthorizationResult:
+        return await service.begin_authorization(
+            AuthorizationRequest(
+                client_id=client.client_id,
+                redirect_uri=client.redirect_uris[0],
+                response_type="code",
+                scopes=("openid",),
+                state="policy-state",
+                nonce=None,
+                code_challenge=CHALLENGE,
+                code_challenge_method="S256",
+            ),
+            OidcRequestContext(ip_address=None, user_agent=None),
+        )
+
+    await redis.start()
+    try:
+        # 1. Without a registered policy the environment policy is not used as a fallback.
+        with pytest.raises(DomainError) as missing:
+            await begin()
+        assert missing.value.code == "POLICY_NOT_INITIALIZED"
+
+        # 2. Initial registration copies the environment policy once and is safe to re-run.
+        first = await policies.initialize(
+            actor_id=admins[0], clients=(client,), reason="integration initial registration"
+        )
+        assert (first["initializedCount"], first["retainedCount"]) == (1, 0)
+        assert isinstance(await begin(), AuthorizationStart)
+
+        # 3. A change needs a second administrator, then applies without a restart.
+        proposed = EditableOidcPolicy.from_client(client).model_copy(
+            update={
+                "required_roles": (
+                    client.required_roles[0].model_copy(update={"service_key": "gitlab"}),
+                ),
+                "groups_service_keys": ("gitlab",),
+            }
+        )
+        change = await policies.request(
+            actor_id=admins[0],
+            client_id=client.client_id,
+            expected_version=1,
+            proposed=proposed,
+            reason="integration change",
+        )
+        with pytest.raises(DomainError) as self_approval:
+            await policies.decide(
+                actor_id=admins[0],
+                client_id=client.client_id,
+                request_id=str(change["id"]),
+                decision="APPROVE",
+                reason="self approval",
+            )
+        assert self_approval.value.code == "POLICY_SELF_APPROVAL_FORBIDDEN"
+        assert (await service._client(client.client_id)).required_roles[0].service_key == (
+            "agent-hub"
+        )
+        await policies.decide(
+            actor_id=admins[1],
+            client_id=client.client_id,
+            request_id=str(change["id"]),
+            decision="APPROVE",
+            reason="integration approval",
+        )
+        applied = await service._client(client.client_id)
+        assert [(role.service_key, role.name) for role in applied.required_roles] == [
+            ("gitlab", "user")
+        ]
+        assert applied.redirect_uris == client.redirect_uris
+        assert applied.client_secret_hash == client.client_secret_hash
+
+        # 4. Re-running the registration keeps the approved policy.
+        again = await policies.initialize(
+            actor_id=admins[0], clients=(client,), reason="integration re-run"
+        )
+        assert (again["initializedCount"], again["retainedCount"]) == (0, 1)
+        assert (await service._client(client.client_id)).required_roles[0].service_key == (
+            "gitlab"
+        )
     finally:
         await redis.close()
         await database.close()
