@@ -261,6 +261,7 @@ class OAuthProfile:
     email_verified: bool
     name: str | None
     profile_url: str | None
+    signup_email_verified: bool = False
 
 
 def _optional_string(value: object, field: str) -> str | None:
@@ -320,6 +321,10 @@ def normalize_provider_profile(provider: OAuthProvider, raw: object) -> OAuthPro
             provider_user_id=str(provider_id),
             email=_optional_string(account.get("email"), "kakao email"),
             email_verified=False,
+            signup_email_verified=(
+                account.get("is_email_verified") is True
+                and account.get("is_email_valid") is True
+            ),
             name=_optional_string(profile.get("nickname"), "kakao nickname"),
             profile_url=_optional_string(
                 profile.get("profile_image_url"), "kakao profile_image_url"

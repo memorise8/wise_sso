@@ -280,3 +280,24 @@ def test_verified_customer_phone_saves_tag_after_lock_and_lookup() -> None:
 )
 def test_mask_duplicate_account_email(email: str | None, masked: str | None) -> None:
     assert mask_email(email) == masked
+
+
+@pytest.mark.parametrize(("limit", "previous_count", "allowed"), [
+    (5, 4, True), (5, 5, False), (100, 5, True), (100, 99, True), (100, 100, False),
+])
+def test_daily_send_limit_for_one_phone_number(limit, previous_count, allowed) -> None:
+    async def run() -> None:
+        redis = _redis()
+        phone = PhoneVerification("ab" * 32, number_daily_limit=limit)
+        number = "010-0000-0003"
+        key = phone._key("number-day", "+821000000003")
+        for _ in range(previous_count):
+            await redis.increment_with_ttl(key, 86400)
+        if allowed:
+            await phone.issue(redis, "user", "session", "address", "request", number)
+            assert (await phone.pending_view(redis, "user", "session")).pending is not None
+        else:
+            with pytest.raises(PhoneVerificationError, match="발송 한도"):
+                await phone.issue(redis, "user", "session", "address", "request", number)
+
+    asyncio.run(run())

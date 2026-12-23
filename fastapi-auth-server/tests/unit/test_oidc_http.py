@@ -23,10 +23,11 @@ from wiseacct_sso.application.oidc import (
     AuthorizationResult,
     AuthorizationStart,
     OidcRequestContext,
-    PhoneLinkStart,
-    PhoneSignupDuplicate,
     OidcService,
     OidcServiceError,
+    PhoneLinkStart,
+    PhoneSignupDuplicate,
+    SocialEmailDuplicate,
     SocialSignupRequired,
     TokenExchangeInput,
     TokenResponse,
@@ -488,7 +489,7 @@ def test_unknown_oidc_paths_and_methods_keep_isolated_error_contract() -> None:
 @pytest.mark.parametrize(
     ("provider", "provider_email", "auto_send"),
     [
-        ("google", "customer@example.test", False),
+        ("google", "customer@example.test", True),
         ("kakao", "customer@example.test", True),
         ("kakao", None, False),
         ("naver", "customer@example.test", True),
@@ -509,10 +510,16 @@ def test_social_signup_needs_same_browser_and_explicit_confirmation(
         async def provider_callback(self, **kwargs: object) -> SocialSignupRequired:
             return SocialSignupRequired(provider_email)
 
-        async def send_social_signup_email(self, **kwargs: str) -> None:
+        async def send_social_signup_email(self, **kwargs: object) -> str:
             assert kwargs["browser_binding"] == "binding-1"
-            self.emails.append(kwargs["email"])
+            self.emails.append(str(kwargs["email"]))
+            assert kwargs["use_code"] is True
             self.sent = True
+            return "email-challenge"
+
+        async def redeem_social_signup_email(self, **kwargs: object) -> str | None:
+            assert kwargs["challenge"] == "email-challenge"
+            return "email-proof" if kwargs["code"] == "012345" else None
 
         async def confirm_social_signup(self, **kwargs: object) -> AuthorizationResult:
             assert self.sent and kwargs["token"] == "email-proof"
@@ -581,9 +588,22 @@ def test_social_signup_needs_same_browser_and_explicit_confirmation(
         == 400
     )
     assert not service.confirmed
+    code_form = {
+        **form, "challenge": "email-challenge", "email": "customer@example.test", "code": "012345"
+    }
+    assert other.post(
+        "/oauth2/social-signup/code", data=code_form, headers={"Origin": PUBLIC_ORIGIN}
+    ).status_code == 400
+    wrong_code = client.post(
+        "/oauth2/social-signup/code", data={**code_form, "code": "123456"},
+        headers={"Origin": PUBLIC_ORIGIN},
+    )
+    assert wrong_code.status_code == 400
+    assert 'name="code"' in wrong_code.text
+    assert not service.confirmed
     completed = client.post(
-        "/oauth2/social-signup/confirm",
-        data={**form, "token": "email-proof"},
+        "/oauth2/social-signup/code",
+        data=code_form,
         headers={"Origin": PUBLIC_ORIGIN},
     )
     assert completed.status_code == 303
@@ -599,8 +619,8 @@ def _assert_signup_email_sent_page(page: Response, email: str) -> None:
     assert "확인 메일을 보냈습니다" in page.text
     assert f"<strong>{email}</strong>" in page.text
     assert page.text.count('action="/oauth2/social-signup/email"') == 2
-    assert page.text.count(f'name="transaction" value="{TRANSACTION}"') == 2
-    assert page.text.count('name="csrf_token" value="csrf-1"') == 2
+    assert page.text.count(f'name="transaction" value="{TRANSACTION}"') == 3
+    assert page.text.count('name="csrf_token" value="csrf-1"') == 3
     assert f'type="hidden" name="email" value="{email}"' in page.text
     assert "다시 보내기" in page.text
     assert "다른 이메일로 받기" in page.text
@@ -617,8 +637,9 @@ def test_social_signup_sent_page_resends_or_changes_address() -> None:
         async def provider_callback(self, **kwargs: object) -> SocialSignupRequired:
             return SocialSignupRequired("kakao-user@example.test")
 
-        async def send_social_signup_email(self, **kwargs: str) -> None:
-            self.emails.append(kwargs["email"])
+        async def send_social_signup_email(self, **kwargs: object) -> str:
+            self.emails.append(str(kwargs["email"]))
+            return "email-challenge"
 
     service = SignupService()
     app = build_oidc_app(
@@ -658,12 +679,17 @@ def test_social_signup_sent_page_resends_or_changes_address() -> None:
 def test_account_signup_prompt_and_continue_require_same_origin() -> None:
     class AccountService(FakeOidcService):
         welcome = True
+        link_enabled = True
+        link_notice: str | None = None
 
         async def account_social_methods(
             self, token: str | None
         ) -> AccountOverview:
             assert token == "account-session"
-            return AccountOverview("account-csrf", ("kakao",), self.welcome, None, "user@example.test")
+            return AccountOverview(
+                "account-csrf", ("kakao",), self.welcome, None, "user@example.test",
+                link_enabled=self.link_enabled, link_notice=self.link_notice,
+            )
 
         async def continue_social_signup(
             self, token: str | None, csrf: str, context: OidcRequestContext
@@ -753,6 +779,15 @@ def test_account_signup_prompt_and_continue_require_same_origin() -> None:
     assert "로그인 방법을 연결할 수 없습니다" in duplicate.text
     assert "이미 연결된 로그인입니다" in duplicate.text
     assert 'href="/oauth2/account"' in duplicate.text
+
+    # The switch hides "link" buttons but keeps unlinking; a failed login-time link is explained.
+    service.link_enabled = False
+    service.link_notice = "가입하려던 계정과 다른 계정으로 로그인해서 연결하지 않았습니다."
+    page = client.get("/oauth2/account")
+    assert "네이버 연결" not in page.text
+    assert "카카오 연결 해제" in page.text
+    assert "소셜 계정을 연결하지 못했습니다" in page.text
+    assert "다른 계정으로 로그인해서" in page.text
 
 
 def test_lab_phone_route_requires_origin_and_keeps_inbox_out_of_cache() -> None:
@@ -1075,3 +1110,229 @@ def test_phone_steps_show_one_step_with_countdowns_and_marked_code_errors() -> N
     assert "번호 변경" in required
     assert 'value="remove"' not in required
     assert 'value="remove"' in _phone_section("c", registered)
+
+
+def test_provider_verified_signup_enters_phone_step_without_sending_email() -> None:
+    class SignupService(FakeOidcService):
+        async def provider_callback(self, **kwargs: object) -> SocialSignupRequired:
+            return SocialSignupRequired("person@gmail.com", "provider-proof")
+
+        async def confirm_social_signup(self, **kwargs: object) -> PhoneView:
+            assert kwargs["token"] == "provider-proof"
+            return PhoneView()
+
+    service = SignupService()
+    app = build_oidc_app(
+        service=service, signup_service=service, public_origin=PUBLIC_ORIGIN, providers=("google",)
+    )
+    client = TestClient(app, base_url=PUBLIC_ORIGIN)
+    _authorize(client)
+    page = client.get(
+        "/oauth2/providers/google/callback",
+        params={"code": "provider-code", "state": PROVIDER_STATE},
+    )
+    assert page.status_code == 200
+    assert 'action="/oauth2/social-signup/phone"' in page.text
+    assert 'action="/oauth2/social-signup/code"' not in page.text
+
+
+def test_duplicate_naver_email_requires_explicit_same_browser_link_post() -> None:
+    from wiseacct_sso.application.oidc import PHONE_LINK_COOKIE, PhoneLinkStart
+
+    class SignupService(FakeOidcService):
+        started = 0
+
+        async def provider_callback(self, **kwargs: object) -> SocialSignupRequired:
+            error = SocialEmailDuplicate("p***@example.test", offer_link=True)
+            error.proof_token = "email-proof"
+            raise error
+
+        async def start_phone_link(self, **kwargs: object) -> PhoneLinkStart:
+            assert kwargs["browser_binding"] == "binding-1"
+            self.started += 1
+            return PhoneLinkStart("/oauth2/login?transaction=" + TRANSACTION, "L" * 43)
+
+    service = SignupService()
+    app = build_oidc_app(
+        service=service, signup_service=service, public_origin=PUBLIC_ORIGIN, providers=("naver",)
+    )
+    client = TestClient(
+        SecurityHeadersMiddleware(app, oidc_form_action_sources=("https://client.example.test",)),
+        base_url=PUBLIC_ORIGIN, follow_redirects=False,
+    )
+    _authorize(client)
+    page = client.get("/oauth2/providers/naver/callback", params={
+        "code": "provider-code", "state": PROVIDER_STATE,
+    })
+    assert page.status_code == 409
+    assert "form-action 'self' https://client.example.test;" in page.headers["content-security-policy"]
+    assert page.headers["referrer-policy"] == "origin"
+    assert 'action="/oauth2/social-signup/phone"' in page.text
+    assert service.started == 0
+    data = {"transaction": TRANSACTION, "csrf_token": "csrf-1", "token": "email-proof", "action": "link"}
+    rejected = client.post("/oauth2/social-signup/phone", data=data, headers={
+        "Origin": "https://other.example.test",
+    })
+    assert rejected.status_code == 400
+    assert service.started == 0
+    accepted = client.post("/oauth2/social-signup/phone", data=data, headers={
+        "Origin": PUBLIC_ORIGIN,
+    })
+    assert accepted.status_code == 303
+    assert accepted.cookies[PHONE_LINK_COOKIE] == "L" * 43
+    assert service.started == 1
+
+
+def test_password_signup_duplicate_allows_explicit_cancellation_before_login() -> None:
+    from wiseacct_sso.application.phone_verification import PhoneAlreadyRegistered
+
+    class PasswordSignup:
+        cancelled = False
+
+        async def password_signup_phone(
+            self, token: str, context: RequestAuditContext, **values: str
+        ) -> PhoneView:
+            if values.get("code"):
+                raise PhoneAlreadyRegistered("existing-customer")
+            return PhoneView()
+
+        async def cancel_password_signup(self, token: str) -> None:
+            assert token == "email-proof"
+            self.cancelled = True
+
+    password_signup = PasswordSignup()
+    origin = "https://auth-lab.wiseaccounting.co.kr"
+    app = build_oidc_app(
+        service=FakeOidcService(), public_origin=origin,
+        password_signup_service=cast(Phase5AuthService, password_signup),
+    )
+    client = TestClient(SecurityHeadersMiddleware(app), base_url=origin, follow_redirects=False)
+    path = "/oauth2/password-signup/phone"
+    duplicate = client.post(
+        path, data={"token": "email-proof", "action": "verify", "value": "654321"},
+        headers={"origin": origin},
+    )
+    assert duplicate.status_code == 409
+    assert "가입 취소하고 기존 계정으로 로그인" in duplicate.text
+    assert 'autocomplete="tel"' in duplicate.text
+    assert not password_signup.cancelled
+
+    action = {"token": "email-proof", "action": "cancel"}
+    assert client.post(path, data=action).status_code == 400
+    assert not password_signup.cancelled
+    response = client.post(path, data=action, headers={"origin": origin})
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login"
+    assert password_signup.cancelled
+
+
+@pytest.mark.parametrize("offer_link", [True, False])
+def test_social_signup_on_registered_email_offers_sign_in_then_link(offer_link: bool) -> None:
+    class SignupService(FakeOidcService):
+        async def confirm_social_signup(self, **kwargs: object) -> PhoneView:
+            raise SocialEmailDuplicate("ow***@example.test", offer_link=offer_link)
+
+        async def social_signup_phone(self, **kwargs: object) -> PhoneView:
+            raise SocialEmailDuplicate("ow***@example.test", offer_link=offer_link)
+
+    service = SignupService()
+    app = build_oidc_app(service=service, signup_service=service, public_origin=PUBLIC_ORIGIN)
+    client = TestClient(app, base_url=PUBLIC_ORIGIN, follow_redirects=False)
+    _authorize(client)
+    headers = {"Origin": PUBLIC_ORIGIN}
+    form = {"transaction": TRANSACTION, "csrf_token": "csrf-1", "token": "email-proof"}
+    for page in (
+        client.post("/oauth2/social-signup/confirm", data=form, headers=headers),
+        client.post(
+            "/oauth2/social-signup/phone",
+            data={**form, "action": "send", "value": "010-0000-0003"},
+            headers=headers,
+        ),
+    ):
+        assert page.status_code == 409
+        assert "이미 가입된 이메일입니다" in page.text and "ow***@example.test" in page.text
+        assert 'autocomplete="tel"' not in page.text
+        if offer_link:
+            assert 'name="action" value="link"' in page.text
+            assert "기존 계정으로 로그인하고 연결" in page.text
+            assert 'value="email-proof"' in page.text
+        else:
+            assert 'name="action" value="link"' not in page.text
+            assert 'href="/login">로그인 화면으로' in page.text
+
+
+def test_login_page_names_the_account_a_pending_link_needs() -> None:
+    class LinkService(FakeOidcService):
+        async def phone_link_for_login(
+            self, transaction_id: str, browser_binding: str, cookie: str
+        ) -> str | None:
+            assert (transaction_id, browser_binding, cookie) == (TRANSACTION, "binding-1", "L" * 43)
+            return "ow***@example.test"
+
+    service = LinkService()
+    app = build_oidc_app(service=service, signup_service=service, public_origin=PUBLIC_ORIGIN)
+    client = TestClient(app, base_url=PUBLIC_ORIGIN, follow_redirects=False)
+    _authorize(client)
+    client.cookies.set("wa_phone_link", "L" * 43, path="/oauth2")
+    page = client.get("/oauth2/login", params={"transaction": TRANSACTION})
+    assert page.status_code == 200
+    assert "<strong>ow***@example.test</strong> 계정으로 로그인하면" in page.text
+    assert "다른 계정으로 로그인하면 연결되지 않습니다" in page.text
+
+
+def test_account_link_after_recent_login_window_offers_relogin() -> None:
+    class AccountService(FakeOidcService):
+        async def start_account_link(self, token: str | None, csrf: str, provider: str) -> str:
+            raise OidcServiceError(
+                "login_required", "기존 로그인 방법으로 다시 인증해 주세요.", status_code=401
+            )
+
+    service = AccountService()
+    app = build_oidc_app(
+        service=service,
+        account_service=cast(OidcService, service),
+        public_origin=PUBLIC_ORIGIN,
+        providers=("kakao",),
+    )
+    client = TestClient(app, base_url=PUBLIC_ORIGIN, follow_redirects=False)
+    page = client.post(
+        "/oauth2/account/link",
+        headers={"Origin": PUBLIC_ORIGIN},
+        data={"csrf_token": "account-csrf", "provider": "kakao"},
+    )
+    assert page.status_code == 401
+    assert 'href="/oauth2/account/login">다시 로그인' in page.text
+
+
+def test_wrong_account_can_cancel_email_link_and_restart_login() -> None:
+    from wiseacct_sso.application.oidc import PHONE_LINK_COOKIE, SocialEmailLinkFailed
+
+    class SignupService(FakeOidcService):
+        cancelled = False
+
+        async def password_login(self, **kwargs: object) -> AuthorizationResult:
+            raise SocialEmailLinkFailed("wrong_account", "naver")
+
+        async def cancel_email_link(self, token: str | None) -> None:
+            assert token == "L" * 43
+            self.cancelled = True
+
+    service = SignupService()
+    app = build_oidc_app(service=service, signup_service=service, public_origin=PUBLIC_ORIGIN)
+    client = TestClient(app, base_url=PUBLIC_ORIGIN, follow_redirects=False)
+    _authorize(client)
+    failed = client.post("/oauth2/login", headers={"Origin": PUBLIC_ORIGIN}, data={
+        "transaction": TRANSACTION, "csrf_token": "csrf-1",
+        "email": "other@example.test", "password": "fixture-password",
+    })
+    assert failed.status_code == 409
+    assert "연결 요청 취소하고 로그인" in failed.text
+    client.cookies.set(PHONE_LINK_COOKIE, "L" * 43)
+    path = "/oauth2/social-signup/cancel-link"
+    assert client.post(path, headers={"Origin": "https://other.example.test"}).status_code == 400
+    assert not service.cancelled
+    result = client.post(path, headers={"Origin": PUBLIC_ORIGIN})
+    assert result.status_code == 303
+    assert result.headers["location"] == "/login"
+    assert "Max-Age=0" in result.headers["set-cookie"]
+    assert service.cancelled

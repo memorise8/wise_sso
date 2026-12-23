@@ -168,3 +168,38 @@ def test_production_signup_shows_configured_social_buttons(synthetic_settings: S
         assert 'href="/oauth2/signup/kakao"' in page.text
         assert 'href="/oauth2/signup/google"' not in page.text
         assert "FANTRA에서 소셜 계정으로 가입" not in page.text
+
+
+def test_lab_signup_and_login_show_oidc_buttons_even_without_legacy_oauth(synthetic_settings: Settings) -> None:
+    origin = "https://auth-lab.wiseaccounting.co.kr"
+    settings = synthetic_settings.model_copy(update={
+        "lab_signup_phone_required": True,
+        "oidc_public_origin": origin,
+        "portal_entry_url": "https://customer-test.wiseaccounting.co.kr",
+        "oauth_enabled_providers": (),
+        "oidc_naver_redirect_uri": f"{origin}/oauth2/providers/naver/callback",
+        "oidc_kakao_redirect_uri": f"{origin}/oauth2/providers/kakao/callback",
+        "oidc_google_redirect_uri": None,
+    })
+    app = FastAPI()
+    app.include_router(build_system_router(
+        settings=settings,
+        readiness_check=lambda: True,
+        static_root=ROOT / "src/wiseacct_sso/static",
+        on_readiness_error=lambda _: None,
+    ))
+    with TestClient(app) as client:
+        page = client.get("/signup", follow_redirects=False)
+        assert page.status_code == 200
+        assert 'href="/oauth2/signup/naver"' in page.text
+        assert 'href="/oauth2/signup/kakao"' in page.text
+        assert 'href="/oauth2/signup/google"' not in page.text
+
+        for path in ("/", "/login"):
+            entry = client.get(path, follow_redirects=False)
+            assert entry.status_code == 303
+            assert entry.headers["location"] == "https://customer-test.wiseaccounting.co.kr/login"
+        login = client.get("/login", params={"client_id": "lab-customer"})
+        assert 'href="/oauth2/portal/login/naver"' in login.text
+        assert 'href="/oauth2/portal/login/kakao"' in login.text
+        assert 'href="/oauth2/portal/login/google"' not in login.text

@@ -177,6 +177,7 @@ class PasswordResetConfirmBody(BaseModel):
 class EmailVerificationRequestBody(EmailBody):
     model_config = ConfigDict(extra="forbid", validate_by_alias=True, validate_by_name=False)
 
+    delivery: Literal["code", "link"] = "link"
     client_id: str | None = Field(default=None, min_length=1, alias="clientId")
     redirect_uri: str | None = Field(default=None, min_length=1, alias="redirectUri")
     state: str | None = Field(default=None, min_length=1)
@@ -220,7 +221,16 @@ class EmailVerificationRequestBody(EmailBody):
 
 
 class EmailVerificationConfirmBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     token: str = Field(min_length=1)
+
+
+class EmailCodeConfirmBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    challenge: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    code: str = Field(pattern=r"^[0-9]{6}$")
 
 
 class AuthExchangeBody(BaseModel):
@@ -439,23 +449,30 @@ def build_auth_router() -> APIRouter:
             )
         try:
             result = await services.request_email_verification(
-                body.email, audit_context(request), handoff
+                body.email, audit_context(request), handoff,
+                **({"use_code": True} if body.delivery == "code" else {}),
             )
         except DomainError as error:
             _raise_public(error)
         content: dict[str, str | bool] = {"status": "accepted"}
         if result is not None and result.mail_sent:
             content["mailSent"] = True
+        if result is not None and result.challenge is not None:
+            content["challenge"] = result.challenge
         return ExpressJsonResponse(status_code=202, content=content)
 
     @router.post("/email-verification/confirm")
     async def confirm_email_verification(
-        body: EmailVerificationConfirmBody,
+        body: EmailVerificationConfirmBody | EmailCodeConfirmBody,
         request: Request,
         services: InjectedPhase5Services,
     ) -> ExpressJsonResponse:
         try:
-            result = await services.confirm_email_verification(body.token, audit_context(request))
+            context = audit_context(request)
+            if isinstance(body, EmailCodeConfirmBody):
+                result = await services.confirm_email_code(body.challenge, body.code, context)
+            else:
+                result = await services.confirm_email_verification(body.token, context)
         except DomainError as error:
             _raise_public(error)
         content: dict[str, str] = {"status": result.status}

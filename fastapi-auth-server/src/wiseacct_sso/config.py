@@ -18,6 +18,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
 from wiseacct_sso.domain.fantra_roles import (
     FANTRA_DEFAULT_ROLE_NAMES,
     is_fantra_service,
@@ -512,6 +513,9 @@ class Settings(BaseSettings):
         validation_alias="PHONE_VERIFICATION_SECRET", repr=False,
     )
     phone_signup_required: bool = Field(default=False, validation_alias="PHONE_SIGNUP_REQUIRED")
+    account_social_link_enabled: bool = Field(
+        default=False, validation_alias="ACCOUNT_SOCIAL_LINK_ENABLED"
+    )
     phone_sens: SensSmsSettings | None = Field(
         default=None, validation_alias="PHONE_SENS_JSON", repr=False
     )

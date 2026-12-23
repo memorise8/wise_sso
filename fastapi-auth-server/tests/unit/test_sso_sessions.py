@@ -5,7 +5,7 @@ import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import cast
 from urllib.parse import parse_qs, urlsplit
 
@@ -1554,3 +1554,44 @@ async def test_fantra_browser_signup_returns_one_use_legacy_pkce_handoff() -> No
     consumed = await store.consume(handoff)
     assert consumed is not None and consumed.user_id == rig.identities.user.id
     assert await store.consume(handoff) is None
+
+
+@pytest.mark.anyio
+async def test_lab_browser_signup_starts_customer_oidc_login_after_signup() -> None:
+    rig = Rig()
+    client = rig.service._clients.get("customer")
+    assert client is not None
+    rig.service._clients = OidcClientRegistry((client.model_copy(update={
+        "client_id": "lab-customer", "allow_social_signup": True, "sso_auto_login": False,
+        "redirect_uris": ("https://customer-test.wiseaccounting.co.kr/callback",),
+    }),))
+    rig.service._signup_origin = "https://auth-lab.wiseaccounting.co.kr"
+    rig.service._signup_phone_required = True
+    rig.service._redis = lambda: cast(RedisStateStore, rig.redis)
+    rig.identities.user = replace(rig.identities.user, user_type="CUSTOMER")
+    started = await rig.service.browser_signup_start()
+    transaction = await rig.service._transactions.consume(
+        started.transaction_id, browser_binding=started.browser_binding
+    )
+    assert transaction is not None and transaction.client_id == "lab-customer"
+    token = await rig.sessions.create(rig.identities.user.id, rig.identities.user.session_version, rig.now)
+    session = await rig.sessions.get(token)
+    assert session is not None
+    rig.client.cookies.set(SSO_COOKIE_NAME, token)
+    await rig.redis.set_if_absent(
+        rig.service._account_welcome_key(token), json.dumps([asdict(transaction), "naver"]).encode(), 90
+    )
+    result = await rig.service.continue_social_signup(
+        token, session.csrf, OidcRequestContext(None, None, token),
+    )
+    assert result.redirect_url == "https://customer-test.wiseaccounting.co.kr/login"
+
+    callback = "https://customer-test.wiseaccounting.co.kr/callback"
+    interactive = rig.authorize("lab-customer", redirect_uri=callback, prompt="login")
+    assert interactive.headers["location"].startswith("/oauth2/login?")
+    destination = rig.authorize("lab-customer", redirect_uri=callback).headers["location"]
+    assert destination.startswith(callback + "?")
+    assert "code" in parse_qs(urlsplit(destination).query)
+    assert rig.authorize("lab-customer", redirect_uri=callback).headers["location"].startswith(
+        "/oauth2/login?"
+    )

@@ -18,7 +18,9 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.exceptions import HTTPException as StarletteHttpException
+
 from wiseacct_sso.api.dependencies import Phase6Services, audit_context
+from wiseacct_sso.api.middleware import OIDC_SERVICE_FORM_HEADER
 from wiseacct_sso.application.auth import PASSWORD_SIGNUP_PHONE_PATH, Phase5AuthService
 from wiseacct_sso.application.invitations import EmployeeInvitationService
 from wiseacct_sso.application.oidc import (
@@ -34,6 +36,7 @@ from wiseacct_sso.application.oidc import (
     OidcServiceError,
     PhoneLinkStart,
     PhoneSignupDuplicate,
+    SocialEmailDuplicate,
     SocialSignupRequired,
     TokenExchangeInput,
     TokenResponse,
@@ -166,8 +169,14 @@ class _SignupPhoneContext(TypedDict):
 
 class OidcSignupHttpService(Protocol):
     async def send_social_signup_email(
-        self, *, transaction_id: str, browser_binding: str, csrf_token: str, email: str
-    ) -> None: ...
+        self, *, transaction_id: str, browser_binding: str, csrf_token: str, email: str,
+        use_code: bool = False,
+    ) -> str | None: ...
+
+    async def redeem_social_signup_email(
+        self, *, transaction_id: str, browser_binding: str, csrf_token: str,
+        challenge: str, code: str,
+    ) -> str | None: ...
 
     async def confirm_social_signup(
         self,
@@ -182,7 +191,9 @@ class OidcSignupHttpService(Protocol):
 
     async def phone_link_for_login(
         self, transaction_id: str, browser_binding: str, cookie: str
-    ) -> bool: ...
+    ) -> str | None: ...
+
+    async def cancel_email_link(self, token: str | None) -> None: ...
 
     async def start_phone_link(
         self, *, transaction_id: str, browser_binding: str, csrf_token: str, token: str,
@@ -321,8 +332,14 @@ def build_oidc_app(
             _clear_session_cookie(response)
         return response
 
+    @app.get("/oauth2/portal/login/{provider}", include_in_schema=False)
     @app.get("/oauth2/signup/{provider}", include_in_schema=False)
     async def browser_signup(provider: str, request: Request) -> Response:
+        login_entry = request.url.path.startswith("/oauth2/portal/login/")
+        if login_entry and origin not in LAB_CUSTOMER_ORIGINS:
+            return _login_error_page("소셜 로그인을 사용할 수 없습니다.", 404)
+        return_path = "/login" if login_entry else "/signup"
+        title = "로그인" if login_entry else "회원가입"
         if account_service is None:
             return _login_error_page("소셜 가입을 사용할 수 없습니다.", 404)
         try:
@@ -347,13 +364,13 @@ def build_oidc_app(
             )
         except ParseError:
             return _account_error_page(
-                "회원가입", "가입 요청을 확인할 수 없습니다.", 400,
-                reauth_url="/signup", login_label="회원가입으로 돌아가기",
+                title, "가입 요청을 확인할 수 없습니다.", 400,
+                reauth_url=return_path, login_label=f"{title} 화면으로 돌아가기",
             )
         except OidcServiceError as error:
             return _account_error_page(
-                "회원가입", error.description, error.status_code,
-                reauth_url="/signup", login_label="회원가입으로 돌아가기",
+                title, error.description, error.status_code,
+                reauth_url=return_path, login_label=f"{title} 화면으로 돌아가기",
             )
         response = RedirectResponse(
             f"/oauth2/providers/{selected}/start?"
@@ -375,12 +392,13 @@ def build_oidc_app(
         except ParseError:
             return _login_error_page("로그인 요청이 만료되었거나 올바르지 않습니다.", 400)
         cookie = request.cookies.get(PHONE_LINK_COOKIE)
-        phone_link = bool(
-            cookie and signup_service is not None
-            and await signup_service.phone_link_for_login(transaction, binding, cookie)
+        link_target = (
+            await signup_service.phone_link_for_login(transaction, binding, cookie)
+            if cookie and signup_service is not None else None
         )
         return _render_login(
-            login_template, transaction, csrf, providers=providers, phone_link=phone_link,
+            login_template, transaction, csrf, providers=providers,
+            phone_link=link_target is not None, link_target=link_target or None,
         )
 
     @app.post("/oauth2/login", include_in_schema=False)
@@ -423,6 +441,8 @@ def build_oidc_app(
                 )
             return _login_error_page("로그인 요청이 만료되었거나 올바르지 않습니다.", 400)
         except OidcServiceError as error:
+            if error.error == "social_email_link_failed":
+                return existing_account_link_error(error)
             if error.error == "access_denied" and error.status_code == 403:
                 message = "이 서비스 사용 권한이 없습니다. 관리자에게 요청하세요."
             elif error.status_code >= 500:
@@ -461,6 +481,20 @@ def build_oidc_app(
             return _login_error_page(error.description, error.status_code)
         return RedirectResponse(destination, status_code=302)
 
+    def existing_account_link_error(error: OidcServiceError) -> HTMLResponse:
+        return HTMLResponse(
+            '<!doctype html><html lang="ko"><meta charset="utf-8">'
+            f'{_AUTH_CSS}<title>소셜 계정 연결</title><main class="auth-shell">'
+            '<section class="auth-panel"><h1>소셜 계정을 연결할 수 없습니다</h1>'
+            f'<p role="alert">{html.escape(error.description)}</p>'
+            '<form method="post" action="/oauth2/social-signup/cancel-link">'
+            '<button class="primary-button" type="submit">연결 요청 취소하고 로그인</button>'
+            '</form></section></main></html>',
+            status_code=error.status_code,
+            headers={"cache-control": "no-store", "referrer-policy": "origin",
+                     OIDC_SERVICE_FORM_HEADER: "1"},
+        )
+
     @app.get("/oauth2/providers/{provider}/callback", include_in_schema=False)
     async def provider_callback(provider: str, request: Request) -> Response:
         transaction: str | None = None
@@ -485,8 +519,10 @@ def build_oidc_app(
                         _context(request),
                     )
                 except OidcServiceError as error:
+                    relogin = error.error == "login_required"
                     return _account_error_page(
-                        "로그인 방법을 연결할 수 없습니다", error.description, error.status_code
+                        "로그인 방법을 연결할 수 없습니다", error.description, error.status_code,
+                        reauth_url="/oauth2/account/login" if relogin else None,
                     )
                 return RedirectResponse("/oauth2/account", status_code=303)
             transaction = provider_state_transaction_id(state)
@@ -521,8 +557,19 @@ def build_oidc_app(
             )
         except ParseError:
             return _login_error_page("소셜 로그인 응답이 올바르지 않습니다.", 400)
+        except SocialEmailDuplicate as error:
+            if transaction is None or not csrf or error.proof_token is None:
+                return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
+            return _social_email_registered_page(
+                transaction, csrf, error.proof_token, error,
+                login_url="https://fantra.co.kr/login" if origin == "https://auth.wiseaccounting.co.kr"
+                else "/login",
+            )
         except OidcServiceError as error:
-            error_response = _login_error_page(error.description, error.status_code)
+            if error.error == "social_email_link_failed":
+                error_response = existing_account_link_error(error)
+            else:
+                error_response = _login_error_page(error.description, error.status_code)
             if transaction is not None:
                 _clear_transaction_cookies(error_response, transaction)
             return error_response
@@ -531,21 +578,42 @@ def build_oidc_app(
         if isinstance(result, SocialSignupRequired):
             if not csrf:
                 return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
-            if selected in ("kakao", "naver") and result.email and signup_service is not None:
+            if result.verified_email_token:
+                return await complete_social_email(
+                    request, transaction, binding, csrf, result.verified_email_token
+                )
+            if result.email and signup_service is not None:
                 try:
-                    await signup_service.send_social_signup_email(
+                    challenge = await signup_service.send_social_signup_email(
                         transaction_id=transaction,
                         browser_binding=binding,
                         csrf_token=csrf,
                         email=result.email,
+                        use_code=True,
                     )
                 except OidcServiceError as error:
                     return _login_error_page(error.description, error.status_code)
-                return _social_signup_email_sent_page(transaction, csrf, result.email)
+                return _social_signup_email_sent_page(transaction, csrf, result.email, challenge)
             return _social_signup_page(transaction, csrf, email=result.email or "")
         response = RedirectResponse(result.redirect_url, status_code=303)
         _set_session_cookie(response, result)
         _clear_transaction_cookies(response, transaction)
+        return response
+
+    @app.post("/oauth2/social-signup/cancel-link", include_in_schema=False)
+    async def cancel_social_email_link(request: Request) -> Response:
+        if signup_service is None:
+            return _login_error_page("가입 서비스를 사용할 수 없습니다.", 404)
+        try:
+            _require_origin(request, origin)
+        except ParseError:
+            return _login_error_page("연결 요청을 확인할 수 없습니다.", 400)
+        await signup_service.cancel_email_link(request.cookies.get(PHONE_LINK_COOKIE))
+        destination = "https://fantra.co.kr/login" if origin == "https://auth.wiseaccounting.co.kr" else "/login"
+        response = RedirectResponse(destination, status_code=303)
+        response.delete_cookie(
+            PHONE_LINK_COOKIE, path="/oauth2", secure=True, httponly=True, samesite="lax"
+        )
         return response
 
     @app.post("/oauth2/social-signup/email", include_in_schema=False)
@@ -554,14 +622,15 @@ def build_oidc_app(
             return _login_error_page("가입 서비스를 사용할 수 없습니다.", 404)
         try:
             transaction, binding, csrf, email = await _social_signup_form(request, origin, "email")
-            await signup_service.send_social_signup_email(
-                transaction_id=transaction, browser_binding=binding, csrf_token=csrf, email=email
+            challenge = await signup_service.send_social_signup_email(
+                transaction_id=transaction, browser_binding=binding, csrf_token=csrf, email=email,
+                use_code=True,
             )
         except ParseError:
             return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
         except OidcServiceError as error:
             return _login_error_page(error.description, error.status_code)
-        return _social_signup_email_sent_page(transaction, csrf, email)
+        return _social_signup_email_sent_page(transaction, csrf, email, challenge)
 
     @app.get("/oauth2/social-signup/confirm", include_in_schema=False)
     async def social_signup_confirmation_page(request: Request) -> Response:
@@ -580,10 +649,48 @@ def build_oidc_app(
 
     @app.post("/oauth2/social-signup/confirm", include_in_schema=False)
     async def social_signup_confirm(request: Request) -> Response:
+        try:
+            transaction, binding, csrf, token = await _social_signup_form(request, origin, "token")
+        except ParseError:
+            return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
+        return await complete_social_email(request, transaction, binding, csrf, token)
+
+    @app.post("/oauth2/social-signup/code", include_in_schema=False)
+    async def social_signup_code(request: Request) -> Response:
         if signup_service is None:
             return _login_error_page("가입 서비스를 사용할 수 없습니다.", 404)
         try:
-            transaction, binding, csrf, token = await _social_signup_form(request, origin, "token")
+            _require_origin(request, origin)
+            fields = ("transaction", "csrf_token", "challenge", "code", "email")
+            values = _required_fields(await _form(request, allowed=frozenset(fields)), fields)
+            transaction = _bounded(values["transaction"], 512)
+            csrf = _bounded(values["csrf_token"], 512)
+            challenge = _bounded(values["challenge"], 64)
+            email = _bounded(values["email"], 254)
+            binding, cookie_csrf = _transaction_cookies(request, transaction)
+            if not binding or cookie_csrf != csrf:
+                raise ParseError("invalid signup browser binding")
+            token = await signup_service.redeem_social_signup_email(
+                transaction_id=transaction, browser_binding=binding, csrf_token=csrf,
+                challenge=challenge, code=values["code"],
+            )
+        except ParseError:
+            return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
+        except OidcServiceError as error:
+            return _login_error_page(error.description, error.status_code)
+        if token is None:
+            return _social_signup_email_sent_page(
+                transaction, csrf, email, challenge,
+                error="인증번호가 올바르지 않거나 만료되었습니다. 필요하면 다시 보내 주세요.",
+            )
+        return await complete_social_email(request, transaction, binding, csrf, token)
+
+    async def complete_social_email(
+        request: Request, transaction: str, binding: str, csrf: str, token: str,
+    ) -> Response:
+        if signup_service is None:
+            return _login_error_page("가입 서비스를 사용할 수 없습니다.", 404)
+        try:
             result = await signup_service.confirm_social_signup(
                 transaction_id=transaction,
                 browser_binding=binding,
@@ -593,6 +700,10 @@ def build_oidc_app(
             )
         except ParseError:
             return _login_error_page("가입 요청을 확인할 수 없습니다.", 400)
+        except SocialEmailDuplicate as error:
+            return _social_email_registered_page(
+                transaction, csrf, token, error, login_url=_signup_login_url(origin)
+            )
         except OidcServiceError as error:
             if error.error == "social_provider_already_linked":
                 login_url = (
@@ -640,12 +751,7 @@ def build_oidc_app(
             }
             if action == "link":
                 start = await signup_service.start_phone_link(**arguments)
-                response = RedirectResponse(start.redirect_url, status_code=303)
-                response.set_cookie(
-                    PHONE_LINK_COOKIE, start.cookie, max_age=PHONE_LINK_TTL_SECONDS,
-                    secure=True, httponly=True, samesite="lax", path="/oauth2",
-                )
-                return response
+                return _social_link_redirect(start)
             try:
                 if action in {"send", "resend"}:
                     view = await signup_service.social_signup_phone(
@@ -678,6 +784,10 @@ def build_oidc_app(
                 400,
                 reauth_url=login_url,
                 login_label="로그인 화면으로 돌아가기",
+            )
+        except SocialEmailDuplicate as error:
+            return _social_email_registered_page(
+                transaction, csrf, token, error, login_url=_signup_login_url(origin)
             )
         except OidcServiceError as error:
             return _account_error_page(
@@ -718,6 +828,13 @@ def build_oidc_app(
                         result = await password_service.password_signup_phone(
                             token, context, code=_bounded(values.get("value", ""), 6)
                         )
+                    elif action == "cancel":
+                        await password_service.cancel_password_signup(token)
+                        destination = (
+                            "https://fantra.co.kr/login"
+                            if origin == "https://auth.wiseaccounting.co.kr" else "/login"
+                        )
+                        return RedirectResponse(destination, status_code=303)
                     else:
                         raise ParseError("invalid phone action")
             except (ParseError, InvalidVerificationTokenError):
@@ -739,11 +856,7 @@ def build_oidc_app(
                         request.method == "POST" and action == "verify"
                         and not isinstance(error, PhoneAlreadyRegistered)
                     ),
-                    existing_login_url=(
-                        ("https://fantra.co.kr/login"
-                         if origin == "https://auth.wiseaccounting.co.kr" else "/login")
-                        if isinstance(error, PhoneAlreadyRegistered) else None
-                    ),
+                    offer_cancel_password_signup=isinstance(error, PhoneAlreadyRegistered),
                 )
             if isinstance(result, PhoneView):
                 resent = request.method == "POST" and action == "resend"
@@ -827,6 +940,8 @@ def build_oidc_app(
                 continue
             if welcome and provider in connected:
                 continue
+            if provider not in connected and not account.link_enabled:
+                continue
             action = "unlink" if provider in connected else "link"
             label = "연결 해제" if action == "unlink" else "연결"
             name = {"google": "Google", "naver": "네이버", "kakao": "카카오"}[provider]
@@ -861,11 +976,12 @@ def build_oidc_app(
                 )
         welcome_note = ""
         continue_form = ""
-        if welcome:
+        if welcome and account.link_enabled:
             welcome_note = (
                 '<p class="panel-lead">Google·네이버·카카오 중 다른 방법으로 가입한 적이 있나요? '
                 "이미 다른 계정에 연결된 방법은 그 계정에서 먼저 해제해 주세요.</p>"
             )
+        if welcome:
             continue_form = (
                 '<form method="post" action="/oauth2/account/continue">'
                 f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
@@ -889,6 +1005,13 @@ def build_oidc_app(
                 'FANTRA로 돌아가기</a>'
             )
         social = "".join(social_rows) or '<p class="panel-lead">관리할 소셜 계정이 없습니다.</p>'
+        link_notice = (
+            '<p class="attention" role="alert">소셜 계정을 연결하지 못했습니다: '
+            f"{html.escape(account.link_notice)}"
+            + (" 연결하려면 아래에서 다시 연결해 주세요." if account.link_enabled else "")
+            + "</p>"
+            if account.link_notice else ""
+        )
         return HTMLResponse(
             '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -907,7 +1030,8 @@ def build_oidc_app(
             '</dl></section>'
             '<section class="panel account-card" aria-labelledby="account-social-heading">'
             '<h2 id="account-social-heading">로그인 방법 관리</h2>'
-            f'{welcome_note}<div class="account-rows">{social}</div>{continue_form}</section>'
+            f'{link_notice}{welcome_note}<div class="account-rows">{social}</div>'
+            f"{continue_form}</section>"
             f'{phone_section}</main></body></html>',
             status_code=status,
         )
@@ -1007,6 +1131,11 @@ def build_oidc_app(
         except ParseError:
             return _account_error_page(title, "계정 변경 요청을 확인할 수 없습니다.", 400)
         except OidcServiceError as error:
+            if error.error == "login_required":
+                return _account_error_page(
+                    title, error.description, error.status_code,
+                    reauth_url="/oauth2/account/login", login_label="다시 로그인",
+                )
             return _account_error_page(title, error.description, error.status_code)
         # A link navigation avoids extending the form-action CSP to third-party providers.
         return HTMLResponse(
@@ -1338,14 +1467,19 @@ def _render_login(
     error: str | None = None,
     status_code: int = 200,
     phone_link: bool = False,
+    link_target: str | None = None,
 ) -> HTMLResponse:
     error_block = (
         "" if error is None else f'<p class="oidc-error" role="alert">{html.escape(error)}</p>'
     )
     if phone_link:
+        target = (
+            f"<strong>{html.escape(link_target)}</strong> 계정으로 로그인하면 "
+            if link_target else "기존 계정으로 로그인하면 "
+        )
         error_block += (
-            '<p class="notice" role="status">'
-            "기존 계정으로 로그인하면 방금 사용한 소셜 계정이 연결됩니다.</p>"
+            f'<p class="notice" role="status">{target}'
+            "방금 사용한 소셜 계정이 연결됩니다. 다른 계정으로 로그인하면 연결되지 않습니다.</p>"
         )
     provider_links = "".join(
         f'<a class="google-button social-{provider}" href="/oauth2/providers/{provider}/start'
@@ -1384,15 +1518,36 @@ async def _social_signup_form(
     return transaction, binding, csrf, _bounded(values[field], 512)
 
 
-def _social_signup_email_sent_page(transaction: str, csrf: str, email: str) -> HTMLResponse:
-    # Both forms post back to /oauth2/social-signup/email, which rate-limits sends
-    # and requires a same-origin Origin header; the middleware keeps this page on
-    # referrer-policy: origin so browsers do not send Origin: null.
+def _social_link_redirect(start: PhoneLinkStart) -> RedirectResponse:
+    response = RedirectResponse(start.redirect_url, status_code=303)
+    response.set_cookie(
+        PHONE_LINK_COOKIE, start.cookie, max_age=PHONE_LINK_TTL_SECONDS,
+        secure=True, httponly=True, samesite="lax", path="/oauth2",
+    )
+    return response
+
+
+def _social_signup_email_sent_page(
+    transaction: str, csrf: str, email: str, challenge: str | None, *, error: str = "",
+) -> HTMLResponse:
     hidden = (
         f'<input type="hidden" name="transaction" value="{html.escape(transaction, quote=True)}">'
         f'<input type="hidden" name="csrf_token" value="{html.escape(csrf, quote=True)}">'
     )
     action = 'method="post" action="/oauth2/social-signup/email"'
+    email_field = f'<input type="hidden" name="email" value="{html.escape(email, quote=True)}">'
+    code_form = (
+        f'<form class="auth-form" method="post" action="/oauth2/social-signup/code">'
+        f'{hidden}{email_field}'
+        f'<input type="hidden" name="challenge" value="{html.escape(challenge or "", quote=True)}">'
+        '<label>이메일 인증번호 <input name="code" inputmode="numeric" '
+        'autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>'
+        '<button type="submit">이메일 인증하기</button></form>'
+    )
+    notice = (
+        f'<p class="notice" data-tone="error" role="alert">{html.escape(error)}</p>'
+        if error else ""
+    )
     return HTMLResponse(
         '<!doctype html><html lang="ko"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -1400,15 +1555,17 @@ def _social_signup_email_sent_page(transaction: str, csrf: str, email: str) -> H
         '<title>확인 메일을 보냈습니다</title><main class="auth-shell">'
         '<section class="auth-panel"><h1>확인 메일을 보냈습니다</h1>'
         f"<p><strong>{html.escape(email)}</strong>(으)로 확인 메일을 보냈습니다. "
-        "가입을 시작한 이 브라우저에서 메일의 링크를 열어 주세요.</p>"
+        "메일에서 확인한 인증번호를 이 화면에 입력해 주세요.</p>"
+        f"{notice}{code_form}"
         f'<form class="auth-form" {action}>{hidden}'
-        f'<input type="hidden" name="email" value="{html.escape(email, quote=True)}">'
+        f"{email_field}"
         '<button type="submit">메일이 오지 않았다면 다시 보내기</button></form>'
         f'<form class="auth-form" {action}>{hidden}'
         '<label>다른 이메일로 받기 <input type="email" name="email" required '
         'autocomplete="email"></label>'
         '<button type="submit">이 주소로 보내기</button></form>'
         "</section></main></html>",
+        status_code=400 if error else 200,
         headers={"referrer-policy": "origin"},
     )
 
@@ -1533,6 +1690,56 @@ def _phone_steps(
     )
 
 
+def _signup_login_url(origin: str) -> str:
+    if origin == "https://auth.wiseaccounting.co.kr":
+        return "https://fantra.co.kr/login"
+    return "/login"
+
+
+def _social_email_registered_page(
+    transaction: str,
+    csrf: str,
+    token: str,
+    error: SocialEmailDuplicate,
+    *,
+    login_url: str,
+) -> HTMLResponse:
+    """Signup reached an existing account: sign in first, then link (never auto-link)."""
+    if error.offer_link:
+        fields = "".join(
+            f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
+            for name, value in (
+                ("transaction", transaction), ("csrf_token", csrf), ("token", token)
+            )
+        )
+        action = (
+            '<form class="auth-form" method="post" action="/oauth2/social-signup/phone">'
+            f'{fields}<input type="hidden" name="action" value="link">'
+            '<button class="primary-button" type="submit">기존 계정으로 로그인하고 연결</button>'
+            "</form>"
+            '<p class="fine-print">로그인하지 않으면 아무것도 연결되지 않습니다. '
+            "연결은 10분 안에 로그인해야 완료됩니다.</p>"
+        )
+    else:
+        action = (
+            f'<p><a class="primary-button" href="{html.escape(login_url, quote=True)}">'
+            "로그인 화면으로</a></p>"
+        )
+    return HTMLResponse(
+        '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"{_AUTH_CSS}"
+        "<title>이미 가입된 이메일 · 회원가입</title></head><body><main class=\"auth-shell\">"
+        '<section class="auth-panel" aria-labelledby="auth-title">'
+        '<div class="heading-group"><h1 id="auth-title">이미 가입된 이메일입니다</h1>'
+        f'<p role="alert">{html.escape(error.description)}</p></div>'
+        f"{action}</section></main></body></html>",
+        status_code=error.status_code,
+        headers={"referrer-policy": "origin", "cache-control": "no-store",
+                 OIDC_SERVICE_FORM_HEADER: "1"},
+    )
+
+
 def _signup_phone_page(
     transaction: str | None,
     csrf: str | None,
@@ -1546,6 +1753,7 @@ def _signup_phone_page(
     action_url: str = "/oauth2/social-signup/phone",
     existing_login_url: str | None = None,
     offer_phone_link: bool = False,
+    offer_cancel_password_signup: bool = False,
 ) -> HTMLResponse:
     fields = "".join(
         f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
@@ -1568,6 +1776,17 @@ def _signup_phone_page(
             f'{fields}<input type="hidden" name="action" value="link">'
             '<button class="secondary-button" type="submit">기존 계정으로 로그인</button></form>'
         )
+    headers = {"referrer-policy": "origin"}
+    if offer_cancel_password_signup:
+        existing_login = (
+            '<p>다른 휴대전화 번호로 가입을 계속하거나, '
+            '이번 가입을 취소하고 기존 계정으로 로그인할 수 있습니다.</p>'
+            f'<form class="auth-form" method="post" action="{html.escape(action_url, quote=True)}">'
+            f'{fields}<input type="hidden" name="action" value="cancel">'
+            '<button class="secondary-button" type="submit">'
+            '가입 취소하고 기존 계정으로 로그인</button></form>'
+        )
+        headers[OIDC_SERVICE_FORM_HEADER] = "1"
     return HTMLResponse(
         '<!doctype html><html lang="ko"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -1581,7 +1800,7 @@ def _signup_phone_page(
         '<p class="fine-print">휴대전화 번호는 본인 확인과 계정 보호에만 사용합니다.</p>'
         "</section></main></body></html>",
         status_code=status,
-        headers={"referrer-policy": "origin"},
+        headers=headers,
     )
 
 

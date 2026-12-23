@@ -436,6 +436,7 @@ class OidcSocialEmailProofStore:
         browser_binding: str,
         email: str,
         ttl_seconds: int,
+        provider_verified: bool = False,
     ) -> str:
         if not 0 < ttl_seconds <= OIDC_TRANSACTION_TTL_SECONDS:
             raise ValueError("Email proof must expire within the OIDC transaction lifetime")
@@ -444,6 +445,7 @@ class OidcSocialEmailProofStore:
                 "signupId": signup_id,
                 "bindingHash": oidc_secret_digest(browser_binding),
                 "email": email,
+                "providerVerified": provider_verified,
             }
         )
         for _ in range(_MAX_GENERATION_ATTEMPTS):
@@ -455,11 +457,16 @@ class OidcSocialEmailProofStore:
     async def consume(self, token: str, *, signup_id: str, browser_binding: str) -> str | None:
         return await self._resolve(token, signup_id, browser_binding, consume=True)
 
-    async def peek(self, token: str, *, signup_id: str, browser_binding: str) -> str | None:
-        return await self._resolve(token, signup_id, browser_binding, consume=False)
+    async def peek(
+        self, token: str, *, signup_id: str, browser_binding: str, mailbox_required: bool = False
+    ) -> str | None:
+        return await self._resolve(
+            token, signup_id, browser_binding, consume=False, mailbox_required=mailbox_required
+        )
 
     async def _resolve(
-        self, token: str, signup_id: str, browser_binding: str, *, consume: bool
+        self, token: str, signup_id: str, browser_binding: str, *,
+        consume: bool, mailbox_required: bool = False
     ) -> str | None:
         if _TRANSACTION_ID.fullmatch(token) is None:
             return None
@@ -475,6 +482,8 @@ class OidcSocialEmailProofStore:
             or not email
             or not hmac.compare_digest(binding_hash, oidc_secret_digest(browser_binding))
         ):
+            return None
+        if mailbox_required and record.get("providerVerified") is True:
             return None
         if not consume:
             return email

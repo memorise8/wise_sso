@@ -11,7 +11,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/assets/auth.css?v=20261126a">
-    <script defer src="/assets/auth.js?v=20261126d"></script>
+    <script defer src="/assets/auth.js?v=20261222-email-code"></script>
   </head>
   <body>
     <main class="auth-shell" data-view="login">
@@ -94,6 +94,17 @@
               <input name="password" type="password" autocomplete="new-password" minlength="8" required>
             </label>
             <button class="primary-button" type="submit">가입 요청</button>
+          </form>
+
+          <form class="auth-form" data-form="signup-email-code" hidden>
+            <label>
+              <span>이메일 인증번호</span>
+              <input name="code" inputmode="numeric" autocomplete="one-time-code"
+                     pattern="[0-9]{6}" maxlength="6" required>
+            </label>
+            <button class="primary-button" type="submit">이메일 인증하기</button>
+            <button type="button" data-resend-signup-email>인증번호 다시 보내기</button>
+            <a href="/signup">가입 다시 시작하기</a>
           </form>
 
           <div class="link-row">

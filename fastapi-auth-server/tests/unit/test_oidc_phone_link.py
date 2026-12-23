@@ -17,7 +17,7 @@ async def _savepoint():
         ("owner", "bound-browser", "old-tag", True, "success", "phone_duplicate"),
         ("another", "bound-browser", "old-tag", True, "failure", "phone_link_wrong_account"),
         ("owner", "bound-browser", "new-tag", True, "failure", "phone_link_number_changed"),
-        ("owner", "bound-browser", "old-tag", False, "failure", "phone_link_provider_conflict"),
+        ("owner", "bound-browser", "old-tag", False, "failure", "phone_link_provider_taken"),
         ("owner", "other-browser", "old-tag", True, None, None),
     ],
 )
@@ -36,9 +36,15 @@ async def test_complete_phone_link_checks_account_browser_and_current_phone(
         },
     }
     service._pending_phone_link = AsyncMock(return_value=pending)
-    redis = Mock(consume=AsyncMock(), get_raw=AsyncMock(return_value=None))
+    redis = Mock(
+        consume=AsyncMock(), get_raw=AsyncMock(return_value=None),
+        set_if_absent=AsyncMock(return_value=True),
+    )
     service._redis = lambda: redis
-    service._identities = Mock(link_social_provider=AsyncMock(return_value=can_link))
+    service._account_social_link_enabled = False
+    service._identities = Mock(link_social_provider_status=AsyncMock(
+        return_value="linked" if can_link else "provider_taken"
+    ))
     service._create_audit = AsyncMock()
     transaction = Mock(client_id="fantra-oidc", browser_binding_hash=binding)
     connection = Mock(begin_nested=_savepoint, scalar=AsyncMock(return_value=tag))
@@ -56,12 +62,20 @@ async def test_complete_phone_link_checks_account_browser_and_current_phone(
         redis.consume.assert_not_awaited()
         assert service._create_audit.await_args.kwargs["outcome"] == expected_outcome
         assert service._create_audit.await_args.kwargs["reason_code"] == reason
+        if expected_outcome == "failure":
+            # The account the customer signed in to gets an explanation on its account page.
+            assert redis.set_if_absent.await_args.args[1] == reason.removeprefix(
+                "phone_link_"
+            ).encode()
+        else:
+            redis.set_if_absent.assert_not_awaited()
 
+    link = service._identities.link_social_provider_status
     if user_id == "owner" and binding == "bound-browser" and tag == "old-tag":
-        service._identities.link_social_provider.assert_awaited_once()
-        assert service._identities.link_social_provider.await_args.kwargs["user_id"] == "owner"
+        link.assert_awaited_once()
+        assert link.await_args.kwargs["user_id"] == "owner"
     else:
-        service._identities.link_social_provider.assert_not_awaited()
+        link.assert_not_awaited()
 
 
 @pytest.mark.anyio
@@ -149,3 +163,46 @@ async def test_phone_link_cookie_consumed_only_after_commit(commit_fails: bool) 
         assert result.clear_phone_link
         assert events == ["commit", "consume"]
     redis.consume_if_exact.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("user_id", "email_owner", "can_link", "error_text"), [
+    ("owner", "owner", True, None),
+    ("different", "owner", True, "다른 계정으로 로그인"),
+    ("owner", None, True, "계정 정보를 다시 확인"),
+    ("owner", "owner", False, "같은 제공자의 다른 계정"),
+])
+async def test_email_duplicate_link_requires_matching_authenticated_account(
+    user_id, email_owner, can_link, error_text,
+) -> None:
+    from wiseacct_sso.application.oidc import OidcServiceError
+
+    service = object.__new__(OidcService)
+    service._pending_phone_link = AsyncMock(return_value={
+        "owner_id": "owner", "client_id": "lab-customer", "binding": "browser",
+        "kind": "email", "email": "person@example.test",
+        "profile": {
+            "provider": "naver", "provider_user_id": "new-id", "email": "person@example.test",
+            "email_verified": False, "name": None, "profile_url": None,
+        },
+    })
+    service._redis = lambda: Mock()
+    service._account_social_link_enabled = True
+    service._signup_role_for_client = Mock()
+    service._identities = Mock(
+        email_owner_for_social_signup=AsyncMock(return_value=(email_owner, True)),
+        link_social_provider_status=AsyncMock(return_value="linked" if can_link else "provider_taken"),
+    )
+    service._create_audit = AsyncMock()
+    connection = Mock(begin_nested=_savepoint)
+    transaction = Mock(client_id="lab-customer", browser_binding_hash="browser")
+    context = OidcRequestContext(None, None, phone_link_token="L" * 43)
+    if error_text:
+        with pytest.raises(OidcServiceError, match=error_text):
+            await service._finish_phone_link(connection, user_id, transaction, context)
+    else:
+        assert await service._finish_phone_link(connection, user_id, transaction, context)
+    if user_id == "owner" and email_owner == "owner":
+        service._identities.link_social_provider_status.assert_awaited_once()
+    else:
+        service._identities.link_social_provider_status.assert_not_awaited()

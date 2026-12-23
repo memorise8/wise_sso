@@ -9,6 +9,7 @@ from typing import Literal, Protocol, cast
 
 from sqlalchemy import delete, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection
+
 from wiseacct_sso.persistence.models import (
     PasswordCredential,
     Role,
@@ -99,6 +100,17 @@ class SocialProviderAlreadyLinked(Exception):
     """A different identity from this provider is already linked to the account."""
 
 
+class SocialEmailAlreadyRegistered(Exception):
+    """Signup reached an existing account by email; linking needs a sign-in first."""
+
+    def __init__(self, owner_user_id: str) -> None:
+        super().__init__("social signup email belongs to an existing account")
+        self.owner_user_id = owner_user_id
+
+
+SocialLinkStatus = Literal["linked", "already_linked", "other_account", "provider_taken"]
+
+
 class OidcIdentityStore:
     """Read OIDC identities without creating or linking accounts."""
 
@@ -162,6 +174,7 @@ class OidcIdentityStore:
         email: str,
         now: datetime,
         signup_role: DefaultRole = DEFAULT_ROLE,
+        require_new_user: bool = False,
     ) -> tuple[str, bool] | None:
         # Serialize competing confirmations for the same email, including first signup.
         await connection.execute(
@@ -181,6 +194,8 @@ class OidcIdentityStore:
         ).scalar_one_or_none()
         if credential_owner is not None and credential_owner != owner:
             return None
+        if require_new_user and linked is not None:
+            raise SocialSignupConflict()
         if linked is not None:
             user = await self.can_verify_social_email(
                 connection, user_id=linked, now=now, signup_role=signup_role
@@ -225,17 +240,45 @@ class OidcIdentityStore:
             return None
         if profile.provider in await self.social_providers(connection, user.id):
             raise SocialProviderAlreadyLinked()
-        await connection.execute(
-            insert(SocialAccount).values(
-                id=application_uuid(),
-                provider=profile.provider,
-                providerUserId=profile.provider_user_id,
-                providerEmail=profile.email,
-                userId=user.id,
-                createdAt=now,
-            )
+        # An existing account is never linked from signup: the customer must sign in
+        # with an existing method first (see OidcService email link offers).
+        raise SocialEmailAlreadyRegistered(user.id)
+
+    async def email_owner_for_social_signup(
+        self,
+        connection: AsyncConnection,
+        *,
+        email: str,
+        profile: OAuthProfileRecord,
+        now: datetime,
+        signup_role: DefaultRole = DEFAULT_ROLE,
+        allow_existing_provider: bool = False,
+    ) -> tuple[str, bool] | None:
+        """Return (owner id, can link after sign-in) when signup meets an existing account."""
+
+        linked = await self.find_existing_social_user_id(
+            connection, provider=profile.provider, provider_user_id=profile.provider_user_id
         )
-        return user.id, False
+        owner = (
+            await connection.execute(select(User.c.id).where(User.c.email == email))
+        ).scalar_one_or_none()
+        if owner is None or str(owner) == linked:
+            return None
+        user = await self.lock_user(connection, user_id=str(owner))
+        linkable = (
+            linked is None
+            and user is not None
+            and user.user_type == "CUSTOMER"
+            and user.email_verified
+            and user.status is UserStatus.ACTIVE
+            and user.email == email
+            and not any(role.name in {"admin", "viewer"} for role in user.roles)
+            and (signup_role.service_key, signup_role.name)
+            in {(role.service_key, role.name) for role in user.roles}
+            and (user.account_expires_at is None or user.account_expires_at > now)
+            and (allow_existing_provider or profile.provider not in await self.social_providers(connection, user.id))
+        )
+        return str(owner), linkable
 
     async def can_verify_social_email(
         self, connection: AsyncConnection, *, user_id: str, now: datetime,
@@ -299,15 +342,28 @@ class OidcIdentityStore:
         profile: OAuthProfileRecord,
         now: datetime,
     ) -> bool:
+        status = await self.link_social_provider_status(
+            connection, user_id=user_id, profile=profile, now=now
+        )
+        return status in ("linked", "already_linked")
+
+    async def link_social_provider_status(
+        self,
+        connection: AsyncConnection,
+        *,
+        user_id: str,
+        profile: OAuthProfileRecord,
+        now: datetime,
+    ) -> SocialLinkStatus:
         owner = await self.find_existing_social_user_id(
             connection,
             provider=profile.provider,
             provider_user_id=profile.provider_user_id,
         )
         if owner is not None:
-            return owner == user_id
+            return "already_linked" if owner == user_id else "other_account"
         if profile.provider in await self.social_providers(connection, user_id):
-            return False
+            return "provider_taken"
         await connection.execute(
             insert(SocialAccount).values(
                 id=application_uuid(),
@@ -318,7 +374,7 @@ class OidcIdentityStore:
                 createdAt=now,
             )
         )
-        return True
+        return "linked"
 
     async def unlink_social_provider(
         self,

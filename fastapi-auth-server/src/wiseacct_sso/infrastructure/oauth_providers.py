@@ -143,6 +143,8 @@ class _KakaoProfile(BaseModel):
 class _KakaoAccount(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True)
     email: str | None = None
+    is_email_valid: bool | None = None
+    is_email_verified: bool | None = None
     profile: _KakaoProfile | None = None
 
     @model_validator(mode="before")
@@ -303,6 +305,11 @@ def normalize_profile(provider: OAuthProvider, raw_user: object) -> OAuthProfile
             False,
             profile.nickname if profile else None,
             _optional_url(profile.profile_image_url if profile else None),
+            signup_email_verified=(
+                account is not None
+                and account.is_email_valid is True
+                and account.is_email_verified is True
+            ),
         )
     except (ValidationError, ValueError) as error:
         raise OAuthProviderInvalidResponseError("OAuth provider profile is invalid") from error

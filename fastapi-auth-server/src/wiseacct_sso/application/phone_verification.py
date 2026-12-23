@@ -13,6 +13,7 @@ from cryptography.fernet import Fernet
 from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection
+
 from wiseacct_sso.domain.users import UserType
 from wiseacct_sso.infrastructure.redis import RedisStateStore
 from wiseacct_sso.infrastructure.sens_sms import SensSmsError, SensSmsSender
@@ -53,6 +54,7 @@ class PhoneAlreadyRegistered(PhoneVerificationError):
             message += f" 기존 로그인 방법 {', '.join(login_methods)}."
         super().__init__(message, status=409)
         self.owner_user_id = owner_user_id
+        self.masked_email = masked_email
 
 
 def mask_email(email: str | None) -> str | None:
@@ -107,11 +109,14 @@ class Challenge:
 
 
 class PhoneVerification:
-    def __init__(self, secret: str, *, sens: SensSmsSender | None = None) -> None:
+    def __init__(
+        self, secret: str, *, sens: SensSmsSender | None = None, number_daily_limit: int = 5
+    ) -> None:
         self._secret = secret.encode("ascii")
         self._cipher = Fernet(self._derive_key())
         self._sender = FakeSmsSender()
         self._sens = sens
+        self._number_daily_limit = number_daily_limit
 
     def _derive_key(self) -> bytes:
         return urlsafe_b64encode(hmac.digest(self._secret, b"phone encryption v1", "sha256"))
@@ -196,7 +201,7 @@ class PhoneVerification:
             raise PhoneVerificationError("60초 후 다시 발송할 수 있습니다.", 429)
         for purpose, subject, seconds, maximum in (
             ("number-window", number, 900, 3),
-            ("number-day", number, 86400, 5),
+            ("number-day", number, 86400, self._number_daily_limit),
             ("account-day", user_id, 86400, 10),
             ("ip-window", address, 900, 20),
             ("lab-day", "all", 86400, 100),

@@ -11,7 +11,12 @@ from uuid import uuid4
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
-from wiseacct_sso.application.phone_verification import PhoneVerification, PhoneView
+
+from wiseacct_sso.application.phone_verification import (
+    PhoneAlreadyRegistered,
+    PhoneVerification,
+    PhoneView,
+)
 from wiseacct_sso.config import RelyingClientPolicy
 from wiseacct_sso.domain.auth import (
     PENDING_PASSWORD_CREDENTIAL_TTL,
@@ -59,6 +64,7 @@ from wiseacct_sso.infrastructure.auth_state import (
     OAuthStateMetadata,
     OAuthStateStore,
 )
+from wiseacct_sso.infrastructure.email_codes import EmailCodeStore
 from wiseacct_sso.infrastructure.mail import MailService
 from wiseacct_sso.infrastructure.oauth_providers import (
     OAuthProviderClient,
@@ -474,6 +480,8 @@ class Phase5AuthService:
         email: str,
         context: RequestAuditContext,
         handoff: ClientHandoff | None = None,
+        *,
+        use_code: bool = False,
     ) -> VerificationAccepted:
         normalized = normalize_verification_email(email)
         validated_handoff = None
@@ -506,7 +514,14 @@ class Phase5AuthService:
             raise DomainError(
                 400, "SIGNUP_EMAIL_UNAVAILABLE", "인증 메일을 보낼 수 없습니다. 가입을 다시 시작해 주세요."
             )
+        challenge = None
         if recipient and user is not None:
+            if use_code:
+                sends = await self._redis().increment_with_ttl(
+                    f"wiseacct:email-code:send:{sha256_token(normalized)}", 600
+                )
+                if sends > 3:
+                    raise DomainError(429, "RATE_LIMITED", "인증 메일 요청 횟수를 초과했습니다.")
             issued = issue_verification_token(now)
 
             async def create(connection: AsyncConnection) -> None:
@@ -523,17 +538,38 @@ class Phase5AuthService:
                 )
 
             await self._database().transaction(database_only_transaction(create))
-            await self._mailer().send_email_verification(
-                to=recipient,
-                verification_url=_url_with_token(self._verification_url_base, issued.value),
-            )
+            if use_code:
+                challenge = await EmailCodeStore(self._redis()).send(
+                    self._mailer(), scope="password-signup", email=recipient, proof=issued.value
+                )
+            else:
+                await self._mailer().send_email_verification(
+                    to=recipient,
+                    verification_url=_url_with_token(self._verification_url_base, issued.value),
+                )
         await self._write_audit(
             event_type="email_verification_request",
             outcome="request",
             user_id=audit_user_id,
             context=context,
         )
-        return VerificationAccepted(mail_sent=self._signup_phone is not None and bool(recipient))
+        return VerificationAccepted(
+            mail_sent=(use_code or self._signup_phone is not None) and bool(recipient),
+            challenge=challenge,
+        )
+
+    async def confirm_email_code(
+        self, challenge: str, code: str, context: RequestAuditContext
+    ) -> EmailVerificationResult:
+        token = await EmailCodeStore(self._redis()).redeem(
+            scope="password-signup", challenge=challenge, code=code
+        )
+        if token is None:
+            raise DomainError(
+                400, "INVALID_EMAIL_CODE",
+                "인증번호가 올바르지 않거나 만료되었습니다. 필요하면 다시 보내 주세요.",
+            )
+        return await self.confirm_email_verification(token, context)
 
     async def password_signup_phone(
         self,
@@ -564,10 +600,37 @@ class Phase5AuthService:
             )
         if code is not None:
             verified_number = await phone.consume_verified(redis, subject, token, code)
-            return await self._confirm_email_verification(
-                token, context, verified_number=verified_number
-            )
+            try:
+                return await self._confirm_email_verification(
+                    token, context, verified_number=verified_number
+                )
+            except PhoneAlreadyRegistered:
+                await redis.set_if_absent(self._password_signup_cancel_key(token), b"1", 300)
+                raise
         return await phone.pending_view(redis, subject, token)
+
+    @staticmethod
+    def _password_signup_cancel_key(token: str) -> str:
+        return "wiseacct:password-signup:cancel:" + sha256_token(token)
+
+    async def cancel_password_signup(self, token: str) -> None:
+        if (
+            self._signup_phone is None
+            or await self._redis().get_raw(self._password_signup_cancel_key(token)) != b"1"
+        ):
+            raise InvalidVerificationTokenError
+
+        async def cancel(connection: AsyncConnection) -> None:
+            record = await self._verification.find_token(connection, token_hash=sha256_token(token))
+            if (
+                record is None or record.used_at is not None or record.expires_at <= utc_now_ms()
+                or not await self._verification.cancel_pending_password_signup(
+                    connection, user_id=record.user_id
+                )
+            ):
+                raise InvalidVerificationTokenError
+
+        await self._database().transaction(database_only_transaction(cancel))
 
     async def confirm_email_verification(
         self, token: str, context: RequestAuditContext

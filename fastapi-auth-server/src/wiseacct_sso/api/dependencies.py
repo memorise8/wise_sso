@@ -104,10 +104,16 @@ class Phase5Services(Protocol):
         email: str,
         context: RequestAuditContext,
         handoff: ClientHandoff | None = None,
+        *,
+        use_code: bool = False,
     ) -> VerificationAccepted: ...
 
     async def confirm_email_verification(
         self, token: str, context: RequestAuditContext
+    ) -> EmailVerificationResult: ...
+
+    async def confirm_email_code(
+        self, challenge: str, code: str, context: RequestAuditContext
     ) -> EmailVerificationResult: ...
 
     async def request_password_reset(
