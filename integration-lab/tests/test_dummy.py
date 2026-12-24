@@ -81,6 +81,7 @@ def rp():
     calls = []
     nonce = [""]
     denied = [False]
+    phone_claim = {}
 
     def handler(request):
         calls.append(request)
@@ -103,11 +104,13 @@ def rp():
                     "sub": "user-1",
                     "email": "user@lab.invalid",
                     "groups": ["lab-customer:user"],
+                    **phone_claim,
                 },
             )
         raise AssertionError(request.url)
 
     app = module.create_app(config, httpx.MockTransport(handler))
+    app.state.phone_claim = phone_claim
     with TestClient(app, base_url="https://localhost:4445") as client:
         yield app, client, calls, nonce, denied
 
@@ -253,3 +256,28 @@ def test_account_reauthentication_returns_only_to_fixed_sso_page(rp):
     result = finish(client, params)
     assert result.status_code == 303
     assert result.headers["location"] == "https://localhost:4444/oauth2/account#phone"
+
+
+def test_phone_required_service_checks_live_verified_status(rp):
+    app, client, calls, nonce, _ = rp
+    assert client.get("/phone-required").status_code == 401
+    params = begin(client)
+    nonce[0] = params["nonce"][0]
+    assert finish(client, params).status_code == 303
+    home = client.get("/")
+    assert 'action="/phone-required"' in home.text
+    denied = client.get("/phone-required")
+    assert denied.status_code == 403
+    assert "/oauth2/account#phone" in denied.text
+
+    app.state.phone_claim["phone_verified"] = True
+    allowed = client.get("/phone-required")
+    assert allowed.status_code == 200
+    assert "이 서비스에 접근할 수 있습니다" in allowed.text
+    assert allowed.headers["cache-control"] == "no-store"
+
+    app.state.phone_claim["phone_verified"] = False
+    assert client.get("/phone-required").status_code == 403
+    app.state.phone_claim["phone_verified"] = "true"
+    assert client.get("/phone-required").status_code == 403
+    assert sum(request.url.path == "/oauth2/userinfo" for request in calls) == 5

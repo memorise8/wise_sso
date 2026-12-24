@@ -151,10 +151,18 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/")
+    @app.get("/phone-required")
     async def home(request: Request):
+        phone_required = request.url.path == "/phone-required"
+        if phone_required and config.kind != "customer":
+            raise HTTPException(404)
         cleanup()
         session = sessions.get(request.cookies.get(config.cookie, ""))
         if session is None:
+            if phone_required:
+                return page(
+                    title, '<p>로그인이 필요합니다.</p><a href="/login">로그인</a>', 401,
+                )
             return page(
                 title,
                 '<p>업무 기능 없이 로그인과 권한 전달만 확인하는 테스트 서비스입니다.</p><p><a href="/login">wise-sso로 로그인</a> · <a href="https://localhost:4444/oauth2/session">중앙 SSO 세션 관리·종료</a></p>',
@@ -179,6 +187,22 @@ def create_app(
                 config.cookie, path="/", secure=True, httponly=True, samesite="lax"
             )
             return response
+        if phone_required:
+            if identity.get("phone_verified") is not True:
+                account = html.escape(config.issuer, quote=True) + "/oauth2/account#phone"
+                return page(
+                    "휴대폰 인증이 필요합니다",
+                    '<p>이 서비스를 이용하려면 Wise SSO 내 정보에서 휴대폰을 인증해 주세요.</p>'
+                    f'<p><a href="{account}">휴대폰 인증하기</a></p>'
+                    '<p><a href="/phone-required">인증 완료 후 다시 확인</a> · '
+                    '<a href="/">돌아가기</a></p>',
+                    403,
+                )
+            return page(
+                "휴대폰 인증이 필요한 서비스",
+                '<p>휴대폰 인증이 확인되었습니다. 이 서비스에 접근할 수 있습니다.</p>'
+                '<p><a href="/">고객용 더미로 돌아가기</a></p>',
+            )
         rows = "".join(
             f"<tr><th>{label}</th><td>{html.escape(str(identity.get(key, '미제공')))}</td></tr>"
             for label, key in [
@@ -190,6 +214,8 @@ def create_app(
         account_link = (
             f'<p><a href="{html.escape(config.issuer, quote=True)}/oauth2/account">'
             '내 정보 · 소셜 계정과 휴대전화 관리</a></p>'
+            '<form method="get" action="/phone-required">'
+            '<button type="submit">휴대폰 인증이 필요한 서비스</button></form>'
             if config.kind == "customer" else ""
         )
         body = f'''<p>로그인 성공 · 이 서비스의 서버 세션이 유지되고 있습니다.</p>{account_link}<table>{rows}</table>

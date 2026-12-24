@@ -1018,6 +1018,8 @@ def test_signup_phone_form_requires_bound_browser_and_returns_oidc_code_after_ve
     assert 'value="email-proof"' in duplicate.text
     assert 'autocomplete="one-time-code"' not in duplicate.text
     assert "existing-customer" not in duplicate.text
+    assert "가입 이메일" not in duplicate.text
+    assert "기존 로그인 방법" not in duplicate.text
     assert 'name="action" value="link"' in duplicate.text
     assert "wa_phone_link" not in duplicate.cookies
     link = {**form, "action": "link"}
@@ -1105,8 +1107,8 @@ def test_phone_steps_show_one_step_with_countdowns_and_marked_code_errors() -> N
     assert "등록된 번호가 없습니다." not in card
 
     registered = PhoneView(registered="010-****-0003", verified_at=datetime.now(UTC))
-    required = _phone_section("c", registered, phone_required=True)
-    assert "휴대전화 번호는 필수입니다" in required
+    required = _phone_section("c", registered, phone_removal_blocked=True)
+    assert "등록 번호는 삭제할 수 없습니다" in required
     assert "번호 변경" in required
     assert 'value="remove"' not in required
     assert 'value="remove"' in _phone_section("c", registered)
@@ -1143,7 +1145,7 @@ def test_duplicate_naver_email_requires_explicit_same_browser_link_post() -> Non
         started = 0
 
         async def provider_callback(self, **kwargs: object) -> SocialSignupRequired:
-            error = SocialEmailDuplicate("p***@example.test", offer_link=True)
+            error = SocialEmailDuplicate(offer_link=True)
             error.proof_token = "email-proof"
             raise error
 
@@ -1230,10 +1232,10 @@ def test_password_signup_duplicate_allows_explicit_cancellation_before_login() -
 def test_social_signup_on_registered_email_offers_sign_in_then_link(offer_link: bool) -> None:
     class SignupService(FakeOidcService):
         async def confirm_social_signup(self, **kwargs: object) -> PhoneView:
-            raise SocialEmailDuplicate("ow***@example.test", offer_link=offer_link)
+            raise SocialEmailDuplicate(offer_link=offer_link)
 
         async def social_signup_phone(self, **kwargs: object) -> PhoneView:
-            raise SocialEmailDuplicate("ow***@example.test", offer_link=offer_link)
+            raise SocialEmailDuplicate(offer_link=offer_link)
 
     service = SignupService()
     app = build_oidc_app(service=service, signup_service=service, public_origin=PUBLIC_ORIGIN)
@@ -1250,7 +1252,8 @@ def test_social_signup_on_registered_email_offers_sign_in_then_link(offer_link: 
         ),
     ):
         assert page.status_code == 409
-        assert "이미 가입된 이메일입니다" in page.text and "ow***@example.test" in page.text
+        assert "이미 가입된 이메일입니다" in page.text
+        assert "ow***@example.test" not in page.text
         assert 'autocomplete="tel"' not in page.text
         if offer_link:
             assert 'name="action" value="link"' in page.text
@@ -1261,13 +1264,13 @@ def test_social_signup_on_registered_email_offers_sign_in_then_link(offer_link: 
             assert 'href="/login">로그인 화면으로' in page.text
 
 
-def test_login_page_names_the_account_a_pending_link_needs() -> None:
+def test_login_page_offers_pending_link_without_identifying_the_account() -> None:
     class LinkService(FakeOidcService):
         async def phone_link_for_login(
             self, transaction_id: str, browser_binding: str, cookie: str
-        ) -> str | None:
+        ) -> bool:
             assert (transaction_id, browser_binding, cookie) == (TRANSACTION, "binding-1", "L" * 43)
-            return "ow***@example.test"
+            return True
 
     service = LinkService()
     app = build_oidc_app(service=service, signup_service=service, public_origin=PUBLIC_ORIGIN)
@@ -1276,7 +1279,8 @@ def test_login_page_names_the_account_a_pending_link_needs() -> None:
     client.cookies.set("wa_phone_link", "L" * 43, path="/oauth2")
     page = client.get("/oauth2/login", params={"transaction": TRANSACTION})
     assert page.status_code == 200
-    assert "<strong>ow***@example.test</strong> 계정으로 로그인하면" in page.text
+    assert "기존 계정으로 로그인하면" in page.text
+    assert "@example.test" not in page.text
     assert "다른 계정으로 로그인하면 연결되지 않습니다" in page.text
 
 
@@ -1336,3 +1340,18 @@ def test_wrong_account_can_cancel_email_link_and_restart_login() -> None:
     assert result.headers["location"] == "/login"
     assert "Max-Age=0" in result.headers["set-cookie"]
     assert service.cancelled
+
+
+def test_userinfo_exposes_phone_status_without_phone_number() -> None:
+    from dataclasses import replace
+
+    class PhoneStatusService(FakeOidcService):
+        async def userinfo(self, access_token: str) -> UserInfo:
+            return replace(await super().userinfo(access_token), phone_verified=False)
+
+    client = _client(PhoneStatusService())
+    response = client.get("/oauth2/userinfo", headers={"authorization": "Bearer opaque-token"})
+    assert response.status_code == 200
+    assert response.json()["phone_verified"] is False
+    assert "phone_number" not in response.json()
+    assert response.headers["cache-control"] == "no-store"

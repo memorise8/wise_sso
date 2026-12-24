@@ -685,8 +685,7 @@ class Phase5AuthService:
                         raise InvalidVerificationTokenError
                 signup_role = self._signup_role
                 if (
-                    verified_number is not None
-                    and signup_role.service_key == "lab-customer"
+                    signup_role.service_key == "lab-customer"
                     and domain_record.handoff is not None
                 ):
                     client = self._client_for_handoff(domain_record.handoff)
@@ -698,7 +697,7 @@ class Phase5AuthService:
                     token_id=domain_record.token_id,
                     user_id=domain_record.user_id,
                     used_at=now,
-                    **({"default_role": signup_role} if verified_number is not None else {}),
+                    **({"default_role": signup_role} if signup_role != DEFAULT_ROLE else {}),
                 )
                 if activated is not None and phone is not None and verified_number is not None:
                     await phone.save_verified(connection, activated, verified_number)

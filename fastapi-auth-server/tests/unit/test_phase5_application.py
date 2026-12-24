@@ -340,8 +340,9 @@ async def test_password_reset_consumption_commits_before_invalid_result_conversi
 
 
 @pytest.mark.anyio
-async def test_lab_password_signup_defers_activation_until_phone_verified(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("phone_required", [True, False])
+async def test_lab_password_signup_assigns_role_after_required_verifications(
+    monkeypatch: pytest.MonkeyPatch, phone_required: bool,
 ) -> None:
     events: list[str] = []
     auth = service(events, database=CommitBoundaryDatabase(events))
@@ -372,7 +373,7 @@ async def test_lab_password_signup_defers_activation_until_phone_verified(
     class Phone:
         save_verified = staticmethod(save)
 
-    auth._signup_phone = cast(PhoneVerification, Phone())
+    auth._signup_phone = cast(PhoneVerification, Phone()) if phone_required else None
     monkeypatch.setattr(EmailVerificationStore, "find_token", find_token)
     monkeypatch.setattr(EmailVerificationStore, "is_pending_signup", pending)
     monkeypatch.setattr(EmailVerificationStore, "confirm", activate)
@@ -389,6 +390,11 @@ async def test_lab_password_signup_defers_activation_until_phone_verified(
         await auth.confirm_email_code("challenge", "000000", CONTEXT)
     assert events == []
     result = await auth.confirm_email_code("challenge", "123456", CONTEXT)
+    if not phone_required:
+        assert result.status == "verified"
+        assert result.redirect_url is None
+        assert events == ["begin", "activate", "commit", "audit"]
+        return
     assert result.status == "phone_required"
     assert result.redirect_url == (
         "https://auth-lab.wiseaccounting.co.kr/oauth2/password-signup/phone?token=token"

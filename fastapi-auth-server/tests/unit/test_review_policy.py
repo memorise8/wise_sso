@@ -170,10 +170,17 @@ def test_production_signup_shows_configured_social_buttons(synthetic_settings: S
         assert "FANTRA에서 소셜 계정으로 가입" not in page.text
 
 
-def test_lab_signup_and_login_show_oidc_buttons_even_without_legacy_oauth(synthetic_settings: Settings) -> None:
+@pytest.mark.parametrize("phone_required", [True, False])
+def test_lab_signup_and_login_show_oidc_buttons_even_without_legacy_oauth(
+    synthetic_settings: Settings, phone_required: bool,
+) -> None:
+    from types import SimpleNamespace
+
     origin = "https://auth-lab.wiseaccounting.co.kr"
     settings = synthetic_settings.model_copy(update={
-        "lab_signup_phone_required": True,
+        "lab_signup_phone_required": phone_required,
+        "oidc_enabled": True,
+        "oidc_clients": (SimpleNamespace(allow_social_signup=True, client_id="lab-customer"),),
         "oidc_public_origin": origin,
         "portal_entry_url": "https://customer-test.wiseaccounting.co.kr",
         "oauth_enabled_providers": (),

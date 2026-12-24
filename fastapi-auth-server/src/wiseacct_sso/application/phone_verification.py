@@ -19,8 +19,6 @@ from wiseacct_sso.infrastructure.redis import RedisStateStore
 from wiseacct_sso.infrastructure.sens_sms import SensSmsError, SensSmsSender
 from wiseacct_sso.persistence.models import (
     CustomerPhone,
-    PasswordCredential,
-    SocialAccount,
     User,
     UserStatus,
     utc_now_ms,
@@ -40,31 +38,9 @@ class PhoneVerificationError(Exception):
 
 
 class PhoneAlreadyRegistered(PhoneVerificationError):
-    def __init__(
-        self,
-        owner_user_id: str | None,
-        *,
-        masked_email: str | None = None,
-        login_methods: tuple[str, ...] = (),
-    ) -> None:
-        message = "다른 계정에 등록된 휴대전화 번호입니다."
-        if masked_email:
-            message += f" 가입 이메일 {masked_email}."
-        if login_methods:
-            message += f" 기존 로그인 방법 {', '.join(login_methods)}."
-        super().__init__(message, status=409)
+    def __init__(self, owner_user_id: str | None) -> None:
+        super().__init__("이미 다른 계정에 등록된 휴대전화 번호입니다.", status=409)
         self.owner_user_id = owner_user_id
-        self.masked_email = masked_email
-
-
-def mask_email(email: str | None) -> str | None:
-    if not email:
-        return None
-    local, separator, domain = email.rpartition("@")
-    if not separator or not local or not domain:
-        return None
-    visible = local[: min(2, len(local) - 1)]
-    return f"{visible}***@{domain}"
 
 
 def normalize_phone(value: str) -> str:
@@ -307,45 +283,6 @@ class PhoneVerification:
             raise PhoneAlreadyRegistered(None)
         return str(owners[0]) if owners else None
 
-    async def registered_number_error(
-        self, connection: AsyncConnection, owner_user_id: str
-    ) -> PhoneAlreadyRegistered:
-        owner = (
-            await connection.execute(
-                select(User.c.email, User.c.emailVerified, User.c.status)
-                .where(
-                    User.c.id == owner_user_id,
-                    User.c.userType == UserType.CUSTOMER,
-                    User.c.status != UserStatus.DELETED,
-                )
-            )
-        ).one_or_none()
-        if owner is None:
-            return PhoneAlreadyRegistered(None)
-        email = mask_email(owner.email) if owner.emailVerified else None
-        if owner.status != UserStatus.ACTIVE:
-            return PhoneAlreadyRegistered(owner_user_id, masked_email=email)
-
-        labels = {"google": "Google", "kakao": "카카오", "naver": "네이버"}
-        providers = set(
-            (await connection.execute(
-                select(SocialAccount.c.provider).where(SocialAccount.c.userId == owner_user_id)
-            )).scalars().all()
-        )
-        methods = [label for provider, label in labels.items() if provider in providers]
-        if owner.emailVerified and owner.email and await connection.scalar(
-            select(PasswordCredential.c.id)
-            .where(
-                PasswordCredential.c.userId == owner_user_id,
-                PasswordCredential.c.email == owner.email,
-            )
-            .limit(1)
-        ) is not None:
-            methods.insert(0, "비밀번호")
-        return PhoneAlreadyRegistered(
-            owner_user_id, masked_email=email, login_methods=tuple(methods)
-        )
-
     async def save_verified(
         self, connection: AsyncConnection, user_id: str, number: str
     ) -> None:
@@ -361,7 +298,7 @@ class PhoneVerification:
             )
             owner = await self.find_customer_owner(connection, number, exclude_user_id=user_id)
             if owner is not None:
-                raise await self.registered_number_error(connection, owner)
+                raise PhoneAlreadyRegistered(owner)
         values = {
             "encryptedNumber": self._encrypt(number),
             "verifiedAt": utc_now_ms(),

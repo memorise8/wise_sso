@@ -23,7 +23,6 @@ from wiseacct_sso.application.phone_verification import (
     PhoneAlreadyRegistered,
     PhoneVerification,
     PhoneView,
-    mask_email,
 )
 from wiseacct_sso.domain.auth import (
     PasswordAuthFailure,
@@ -182,7 +181,6 @@ class _PendingPhoneLink(TypedDict):
     # "email" offers come from a signup email that already belongs to an account.
     kind: NotRequired[Literal["phone", "email"]]
     email: NotRequired[str]
-    target: NotRequired[str | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,8 +191,7 @@ class PhoneLinkStart:
 
 class PhoneSignupDuplicate(PhoneAlreadyRegistered):
     def __init__(self, duplicate: PhoneAlreadyRegistered) -> None:
-        super().__init__(duplicate.owner_user_id, masked_email=duplicate.masked_email)
-        self.args = duplicate.args
+        super().__init__(duplicate.owner_user_id)
 
 
 ACCOUNT_LINK_NOTICE_TTL_SECONDS = 24 * 60 * 60
@@ -243,6 +240,7 @@ class UserInfo:
     groups: tuple[str, ...]
     account_type: str | None = None
     account_expires_at: int | None = None
+    phone_verified: bool | None = None
 
 
 ADMIN_AUTH_MAX_AGE_SECONDS = 15 * 60
@@ -291,15 +289,14 @@ class OidcServiceError(Exception):
 class SocialEmailDuplicate(OidcServiceError):
     """Social signup used an email that already belongs to an account."""
 
-    def __init__(self, masked_email: str | None, *, offer_link: bool) -> None:
-        shown = f"({masked_email})" if masked_email else ""
+    def __init__(self, *, offer_link: bool) -> None:
         if offer_link:
             description = (
-                f"이미 가입된 이메일입니다{shown}. 기존 로그인 방법으로 로그인하면 "
+                "이미 가입된 이메일입니다. 기존 계정으로 로그인하면 "
                 "방금 사용한 소셜 계정이 이 계정에 연결됩니다."
             )
         else:
-            description = f"이미 가입된 이메일입니다{shown}. 기존 로그인 방법으로 로그인해 주세요."
+            description = "이미 가입된 이메일입니다. 기존 계정으로 로그인해 주세요."
         super().__init__("social_email_registered", description, status_code=409)
         self.offer_link = offer_link
         self.proof_token: str | None = None
@@ -330,7 +327,7 @@ class AccountOverview:
     name: str | None = field(repr=False)
     email: str | None = field(repr=False)
     phone_notice: bool = False
-    phone_required: bool = False
+    phone_removal_blocked: bool = False
     link_enabled: bool = False
     link_notice: str | None = None
 
@@ -625,7 +622,7 @@ class OidcService:
                  if client.allow_social_signup and FANTRA_CALLBACK in client.redirect_uris),
                 None,
             )
-        if not self._signup_phone_required or client is None or not client.allow_social_signup:
+        if client is None or not client.allow_social_signup:
             raise OidcServiceError(
                 "invalid_request", "소셜 가입을 사용할 수 없습니다.", status_code=404
             )
@@ -1160,7 +1157,6 @@ class OidcService:
         if found is None:
             return
         owner_id, linkable = found
-        masked = mask_email(email)
         redis_provider = self._redis
         offer_link = linkable and self._account_social_link_enabled and redis_provider is not None
         if offer_link and redis_provider is not None:
@@ -1169,7 +1165,6 @@ class OidcService:
                 "owner_id": owner_id,
                 "number_tag": "",
                 "email": email,
-                "target": masked,
                 "client_id": transaction.client_id,
                 "binding": (
                     None
@@ -1197,7 +1192,7 @@ class OidcService:
             context=context,
             provider=profile.provider,
         )
-        error = SocialEmailDuplicate(masked, offer_link=offer_link)
+        error = SocialEmailDuplicate(offer_link=offer_link)
         error.proof_token = token
         raise error
 
@@ -1231,17 +1226,13 @@ class OidcService:
 
     async def phone_link_for_login(
         self, transaction_id: str, browser_binding: str, cookie: str
-    ) -> str | None:
-        """Return the masked target account ("" if unknown) when a link waits for login."""
-
+    ) -> bool:
         try:
             transaction = await self._bound_transaction(transaction_id, browser_binding)
             pending = await self._pending_phone_link(cookie)
         except OidcServiceError:
-            return None
-        if pending is None or not await self._phone_link_matches(cookie, pending, transaction):
-            return None
-        return pending.get("target") or ""
+            return False
+        return pending is not None and await self._phone_link_matches(cookie, pending, transaction)
 
     @staticmethod
     def _account_link_notice_key(user_id: str) -> bytes:
@@ -1473,7 +1464,7 @@ class OidcService:
                         connection, verified_number, exclude_user_id=enrollment[0]
                     )
                     if owner is not None:
-                        raise await phone.registered_number_error(connection, owner)
+                        raise PhoneAlreadyRegistered(owner)
                 # A duplicate rolls back enrollment and leaves these proofs usable for a new SMS.
                 if (
                     await proofs.consume(token, **proof_binding) != email
@@ -1488,7 +1479,6 @@ class OidcService:
             if duplicate.owner_user_id is not None and verified_number is not None and phone:
                 offer = {
                     "kind": "phone",
-                    "target": duplicate.masked_email,
                     "owner_id": duplicate.owner_user_id,
                     "number_tag": phone.lookup_tag(verified_number),
                     "client_id": transaction.client_id,
@@ -1520,7 +1510,7 @@ class OidcService:
         except SocialProviderAlreadyLinked:
             raise self._social_provider_already_linked(profile.provider) from None
         except SocialEmailAlreadyRegistered:
-            raise SocialEmailDuplicate(mask_email(email), offer_link=False) from None
+            raise SocialEmailDuplicate(offer_link=False) from None
         except (IntegrityError, SocialSignupConflict):
             raise OidcServiceError("invalid_request", "가입 요청을 다시 시작해 주세요.") from None
         if enrollment is None:
@@ -1528,7 +1518,7 @@ class OidcService:
                 "access_denied", "기존 로그인 방법으로 먼저 로그인해 주세요.", status_code=403
             )
         user_id, created = enrollment
-        if created and self._sessions is not None:
+        if created and self._signup_phone_required and self._sessions is not None:
             ttl = (transaction.expires_at_epoch_ms - self._clock_ms()) // 1000
             if ttl > 0:
                 now = self._clock_ms() // 1000
@@ -1549,9 +1539,12 @@ class OidcService:
                 return AuthorizationResult(
                     "/oauth2/account", session_token, SSO_SESSION_TTL_SECONDS
                 )
-        return await self._complete_authorization(
+        result = await self._complete_authorization(
             user_id, transaction, context, login_method="oauth", provider=profile.provider
         )
+        if not self._signup_phone_required and result.session_token is not None:
+            await self._allow_lab_signup_service_return(transaction, result, result.session_token)
+        return result
 
     async def provider_error(
         self,
@@ -1715,6 +1708,17 @@ class OidcService:
                     status_code=401,
                     www_authenticate=True,
                 )
+            phone_verified = None
+            if (
+                self._phone_verification is not None
+                and client.allow_social_signup
+                and identity.account_type == "customer"
+            ):
+                phone_verified = (await connection.scalar(
+                    select(CustomerPhone.c.verifiedAt).where(
+                        CustomerPhone.c.userId == identity.user_id
+                    )
+                )) is not None
             return UserInfo(
                 sub=identity.user_id,
                 email=identity.email if identity.email_verified else None,
@@ -1723,6 +1727,7 @@ class OidcService:
                 groups=project_groups(identity, client),
                 account_type=identity.account_type,
                 account_expires_at=identity.account_expires_at,
+                phone_verified=phone_verified,
             )
 
     async def _complete_authorization(
@@ -2061,10 +2066,10 @@ class OidcService:
             elif action == "verify":
                 await phone.verify(connection, redis, user.id, token, value)
             elif action == "remove":
-                if self._signup_phone_required and user.user_type == "CUSTOMER":
+                if user.user_type == "CUSTOMER":
                     raise OidcServiceError(
                         "access_denied",
-                        "휴대전화 번호는 필수입니다. 새 번호를 인증해 변경해 주세요.",
+                        "등록 번호는 삭제할 수 없습니다. 새 번호를 인증해 변경해 주세요.",
                         status_code=403,
                     )
                 await phone.remove(connection, redis, user.id)
@@ -2114,7 +2119,7 @@ class OidcService:
             name=user.name,
             email=user.email,
             phone_notice=phone_notice,
-            phone_required=self._signup_phone_required and user.user_type == "CUSTOMER",
+            phone_removal_blocked=user.user_type == "CUSTOMER",
             link_enabled=self._account_social_link_enabled,
             link_notice=link_notice,
         )
@@ -2154,16 +2159,22 @@ class OidcService:
             existing_session=session,
             show_phone_notice=False,
         )
+        await self._allow_lab_signup_service_return(transaction, result, token)
+        return result
+
+    async def _allow_lab_signup_service_return(
+        self, transaction: OidcAuthorizationTransaction, result: AuthorizationResult, token: str
+    ) -> None:
         lab_home = LAB_CUSTOMER_ORIGINS.get(self._signup_origin or "")
         if (
-            transaction.browser_signup
+            self._redis is not None
+            and transaction.browser_signup
             and transaction.client_id == "lab-customer"
             and lab_home
             and result.redirect_url == lab_home + "/login"
             and not self._client(transaction.client_id).sso_auto_login
         ):
             await self._redis().set_if_absent(self._lab_signup_continue_key(token), b"1", 90)
-        return result
 
     @staticmethod
     def _account_link_key(state: str) -> bytes:

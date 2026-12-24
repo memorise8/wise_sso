@@ -81,9 +81,9 @@ async def test_complete_phone_link_checks_account_browser_and_current_phone(
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("required", "user_type", "allowed"),
-    [(True, "CUSTOMER", False), (False, "CUSTOMER", True), (True, "EMPLOYEE", True)],
+    [(True, "CUSTOMER", False), (False, "CUSTOMER", False), (True, "EMPLOYEE", True)],
 )
-async def test_required_customer_phone_cannot_be_removed(required, user_type, allowed) -> None:
+async def test_customer_phone_cannot_be_removed_regardless_of_signup_policy(required, user_type, allowed) -> None:
     from wiseacct_sso.application.oidc import OidcServiceError
 
     service = object.__new__(OidcService)

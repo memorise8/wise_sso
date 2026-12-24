@@ -180,3 +180,30 @@ Redis state, **do not restore the database during routine application
 rollback**: restoring would discard valid writes made after cutover. Database
 restore is a separate disaster-recovery action governed by the approved backup
 policy and evidence, not a normal version rollback step.
+
+### Account signup with optional phone verification
+
+For the email-only signup rollout, set `LAB_SIGNUP_PHONE_REQUIRED=false` in Lab
+and `PHONE_SIGNUP_REQUIRED=false` in production after validation. Keep the
+existing phone verification secret and SMS provider configured to offer
+registration in `/oauth2/account#phone`. OIDC social signup remains controlled by
+the client's `allowSocialSignup`. Its verified email requirements and the
+existing-account sign-in requirement for duplicate emails continue to apply.
+
+A service that requires phone verification for an action can read
+`phone_verified` from its access token's `GET /oauth2/userinfo` response. Wise
+SSO includes this boolean for customer accounts on social-signup clients when phone verification
+is configured. It reads the current registration and never returns the number.
+The service should keep the pending action in its own session, direct the user
+to `/oauth2/account#phone`, and recheck the same subject's live status on return.
+A missing claim cannot satisfy the check. Services retain control of their
+payment, point and promotion policies. For legacy handoff clients, a service
+verification contract must be agreed before using this check in production.
+
+A duplicate verified phone number currently sends the user to the existing
+account's sign-in. Account consolidation requires fresh authentication to
+both accounts, explicit confirmation, and evidence from affected services
+that no data needs transfer. Keep the verified account's subject ID and notify
+both accounts. Do not transfer logins or retire a subject while service data
+ownership is unknown. Implement any eventual consolidation as a separate
+audited operation with a retry-safe result.

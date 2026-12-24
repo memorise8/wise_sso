@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.datastructures import Headers
 
 from wiseacct_sso.api.staticfiles import conditional_file_response
-from wiseacct_sso.application.oidc import LAB_CUSTOMER_ORIGINS
+from wiseacct_sso.application.oidc import FANTRA_CALLBACK, LAB_CUSTOMER_ORIGINS
 from wiseacct_sso.config import Settings
 
 ReadinessCheck = Callable[[], bool | Awaitable[bool]]
@@ -76,14 +76,23 @@ def build_system_router(
 
     signup_phone_required = settings.phone_signup_required or settings.lab_signup_phone_required
     lab_customer_origin = LAB_CUSTOMER_ORIGINS.get(settings.oidc_public_origin or "")
+    social_signup_enabled = signup_phone_required or (
+        settings.oidc_enabled and any(
+            client.allow_social_signup and (
+                client.client_id == "lab-customer" if lab_customer_origin
+                else FANTRA_CALLBACK in client.redirect_uris
+            )
+            for client in settings.oidc_clients
+        )
+    )
 
     def html_response(filename: str, request: Request) -> Response:
         if filename == "auth-portal.html":
             page = (static_root / filename).read_text()
             social_entry = None
-            if request.url.path == "/signup" and signup_phone_required:
+            if request.url.path == "/signup" and social_signup_enabled:
                 social_entry = "/oauth2/signup"
-            elif request.url.path in {"/", "/login"} and settings.lab_signup_phone_required:
+            elif request.url.path in {"/", "/login"} and social_signup_enabled and lab_customer_origin:
                 social_entry = "/oauth2/portal/login"
             if social_entry:
                 for provider in ("google", "naver", "kakao"):
@@ -125,17 +134,17 @@ def build_system_router(
         return endpoint
 
     def portal_entry(request: Request) -> Response:
-        if request.url.path == "/signup" and signup_phone_required:
+        if request.url.path == "/signup" and social_signup_enabled:
             return html_response("auth-portal.html", request)
         if (
-            request.url.path in {"/", "/login"} and settings.lab_signup_phone_required
+            request.url.path in {"/", "/login"} and social_signup_enabled
             and lab_customer_origin and "client_id" not in request.query_params
         ):
             return RedirectResponse(
                 lab_customer_origin + "/login", 303, headers={"cache-control": "no-store"}
             )
         if (
-            request.url.path == "/login" and settings.phone_signup_required
+            request.url.path == "/login" and social_signup_enabled and not lab_customer_origin
             and "client_id" not in request.query_params
         ):
             return RedirectResponse(

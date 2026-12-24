@@ -246,9 +246,11 @@ def create_runtime_app() -> FastAPI:
     mail_service = create_mail_service(settings)
     token_codec = JwtTokenCodec.from_settings(settings)
     signup_phone_required = settings.phone_signup_required or settings.lab_signup_phone_required
-    signup_role = (
-        DefaultRole("lab-customer", "user") if settings.lab_signup_phone_required else DEFAULT_ROLE
+    lab_customer_signup = settings.lab_signup_phone_required or any(
+        client.client_id == "lab-customer" and client.allow_social_signup
+        for client in settings.oidc_clients
     )
+    signup_role = DefaultRole("lab-customer", "user") if lab_customer_signup else DEFAULT_ROLE
     phone_secret = settings.phone_verification_secret or settings.lab_phone_secret
     phone_sens = settings.phone_sens or settings.lab_phone_sens
     phone_verification = (
