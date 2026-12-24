@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from wiseacct_sso.application.oidc_policy_resolver import OidcPolicyResolver
 from wiseacct_sso.application.phone_verification import (
     PhoneAlreadyRegistered,
     PhoneVerification,
@@ -344,6 +345,7 @@ class OidcService:
         database: DatabaseProvider,
         passwords: AsyncPasswordHasher,
         clients: OidcClientRegistry,
+        policy_resolver: OidcPolicyResolver | None = None,
         transactions: OidcAuthorizationTransactionStore,
         provider_states: OidcProviderStateStore,
         codes: OidcAuthorizationCodeStore,
@@ -372,6 +374,7 @@ class OidcService:
         self._database = database
         self._passwords = passwords
         self._clients = clients
+        self._policy_resolver = policy_resolver
         self._transactions = transactions
         self._provider_states = provider_states
         self._codes = codes
@@ -398,7 +401,7 @@ class OidcService:
     async def begin_authorization(
         self, request: AuthorizationRequest, context: OidcRequestContext
     ) -> AuthorizationStart | AuthorizationResult:
-        client = self._client(request.client_id)
+        client = await self._client(request.client_id)
         redirect_uri = self._validated_redirect(client, request.redirect_uri)
         if request.response_type != "code":
             self._raise_authorization_error(
@@ -933,7 +936,7 @@ class OidcService:
         signup_enabled = (
             not transaction.admin_browser
             and transaction.client_id != ACCOUNT_BROWSER_CLIENT
-            and self._client(transaction.client_id).allow_social_signup
+            and (await self._client(transaction.client_id)).allow_social_signup
             and self._redis is not None
             and self._signup_mail is not None
         )
@@ -948,7 +951,7 @@ class OidcService:
                 needs_email = (
                     await self._identities.can_verify_social_email(
                         connection, user_id=user_id, now=utc_now_ms(),
-                        signup_role=self._signup_role_for_client(transaction.client_id),
+                        signup_role=await self._signup_role_for_client(transaction.client_id),
                     )
                     is not None
                 )
@@ -1017,7 +1020,7 @@ class OidcService:
             self._redis is None
             or transaction.admin_browser
             or not transaction.csrf_matches(csrf_token)
-            or not self._client(transaction.client_id).allow_social_signup
+            or not (await self._client(transaction.client_id)).allow_social_signup
         ):
             raise OidcServiceError("invalid_request", "Invalid signup transaction")
         raw = await self._redis().get_raw(self._signup_key(transaction_id))
@@ -1155,7 +1158,7 @@ class OidcService:
                     False, profile.name, profile.profile_url,
                 ),
                 now=utc_now_ms(),
-                signup_role=self._signup_role_for_client(transaction.client_id),
+                signup_role=await self._signup_role_for_client(transaction.client_id),
             )
         if found is None:
             return
@@ -1356,7 +1359,7 @@ class OidcService:
                             False, profile.name, profile.profile_url,
                         ),
                         now=utc_now_ms(),
-                        signup_role=self._signup_role_for_client(transaction.client_id),
+                        signup_role=await self._signup_role_for_client(transaction.client_id),
                         allow_existing_provider=True,
                     )
                     != (user_id, True)
@@ -1463,7 +1466,7 @@ class OidcService:
                     ),
                     email=email,
                     now=utc_now_ms(),
-                    signup_role=self._signup_role_for_client(transaction.client_id),
+                    signup_role=await self._signup_role_for_client(transaction.client_id),
                     require_new_user=mailbox_proof is None,
                 )
                 if enrollment and enrollment[1] and verified_number is not None and phone:
@@ -1534,7 +1537,7 @@ class OidcService:
                 now = self._clock_ms() // 1000
                 async with self._database().engine.begin() as connection:
                     user = await self._identities.lock_user(connection, user_id=user_id)
-                    identity, _ = self._eligible_identity(user, self._client(transaction.client_id))
+                    identity, _ = self._eligible_identity(user, await self._client(transaction.client_id))
                     if user is None or identity is None:
                         raise OidcServiceError("access_denied", "가입 계정을 확인할 수 없습니다.")
                     session_token = await self._sessions.create(user.id, user.session_version, now)
@@ -1587,7 +1590,7 @@ class OidcService:
         if input.grant_type != "authorization_code":
             raise OidcServiceError("unsupported_grant_type", "Unsupported grant type")
         await self._enforce_client_rate_limit(input.client_id)
-        client = self._clients.get(input.client_id)
+        client = await self._resolved_client_or_none(input.client_id)
         expected_hash = DUMMY_PASSWORD_HASH if client is None else client.client_secret_hash
         authenticated = await self._passwords.verify_password(expected_hash, input.client_secret)
         if client is None or not authenticated:
@@ -1692,7 +1695,7 @@ class OidcService:
             raise OidcServiceError(
                 "invalid_token", "Invalid access token", status_code=401, www_authenticate=True
             )
-        client = self._clients.get(stored.client_id)
+        client = await self._resolved_client_or_none(stored.client_id)
         if client is None:
             await self._best_effort_revoke_access(access_token)
             raise OidcServiceError(
@@ -1740,7 +1743,7 @@ class OidcService:
         allow_phone_link: bool = False,
     ) -> AuthorizationResult:
         account_login = transaction.client_id == ACCOUNT_BROWSER_CLIENT
-        client = None if account_login else self._client(transaction.client_id)
+        client = None if account_login else await self._client(transaction.client_id)
         prepared_code: str | None = None
         prepared_session: str | None = None
         browser_redirect: str | None = None
@@ -2142,7 +2145,7 @@ class OidcService:
         transaction = OidcAuthorizationTransaction(**values)
         if (
             transaction.expires_at_epoch_ms <= self._clock_ms()
-            or not self._client(transaction.client_id).allow_social_signup
+            or not (await self._client(transaction.client_id)).allow_social_signup
         ):
             raise OidcServiceError("invalid_request", "가입 요청이 만료됐습니다.")
         result = await self._complete_authorization(
@@ -2160,7 +2163,7 @@ class OidcService:
             and transaction.client_id == "lab-customer"
             and lab_home
             and result.redirect_url == lab_home + "/login"
-            and not self._client(transaction.client_id).sso_auto_login
+            and not (await self._client(transaction.client_id)).sso_auto_login
         ):
             await self._redis().set_if_absent(self._lab_signup_continue_key(token), b"1", 90)
         return result
@@ -2382,7 +2385,7 @@ class OidcService:
         return transaction
 
     async def admin_client_page(self, *, page: int, page_size: int) -> dict[str, object]:
-        clients = sorted(self._clients.clients, key=lambda client: client.client_id)
+        clients = sorted(await self._resolved_clients(), key=lambda client: client.client_id)
         start = (page - 1) * page_size
         selected = clients[start : start + page_size]
         counts = dict.fromkeys((client.client_id for client in selected), 0)
@@ -2414,7 +2417,7 @@ class OidcService:
     async def admin_client_member_page(
         self, client_id: str, *, page: int, page_size: int
     ) -> dict[str, object] | None:
-        client = self._clients.get(client_id)
+        client = await self._resolved_client_or_none(client_id)
         if client is None:
             return None
 
@@ -2473,7 +2476,7 @@ class OidcService:
         user, profile = record
         profile.update(activity)
         eligible = []
-        for client in sorted(self._clients.clients, key=lambda item: item.client_id):
+        for client in sorted(await self._resolved_clients(), key=lambda item: item.client_id):
             identity, _ = self._eligible_identity(user, client)
             if identity is not None:
                 eligible.append(
@@ -2510,7 +2513,7 @@ class OidcService:
             async for record, _ in iter_admin_access_users(connection):
                 if record.id in wanted:
                     found[record.id] = record
-        clients = sorted(self._clients.clients, key=lambda item: item.client_id)
+        clients = sorted(await self._resolved_clients(), key=lambda item: item.client_id)
         result: dict[str, list[dict[str, object]]] = {}
         for user_id in user_ids:
             user = found.get(user_id)
@@ -2593,12 +2596,29 @@ class OidcService:
             return None, "OIDC_GROUPS_INVALID"
         return identity, None
 
-    def _signup_role_for_client(self, client_id: str) -> DefaultRole:
-        role = self._client(client_id).required_roles[0]
+    async def _signup_role_for_client(self, client_id: str) -> DefaultRole:
+        role = (await self._client(client_id)).required_roles[0]
         return DefaultRole(role.service_key, role.name)
 
-    def _client(self, client_id: str) -> OidcClientPolicy:
-        client = None if client_id == ACCOUNT_BROWSER_CLIENT else self._clients.get(client_id)
+    async def _resolved_client_or_none(self, client_id: str) -> OidcClientPolicy | None:
+        client = self._clients.get(client_id)
+        if client is None:
+            return None
+        if self._policy_resolver is None:
+            return client
+        return await self._policy_resolver.resolve(client)
+
+    async def _resolved_clients(self) -> tuple[OidcClientPolicy, ...]:
+        if self._policy_resolver is None:
+            return self._clients.clients
+        return tuple(
+            [await self._policy_resolver.resolve(client) for client in self._clients.clients]
+        )
+
+    async def _client(self, client_id: str) -> OidcClientPolicy:
+        if client_id == ACCOUNT_BROWSER_CLIENT:
+            raise OidcServiceError("invalid_request", "Unknown client")
+        client = await self._resolved_client_or_none(client_id)
         if client is None:
             raise OidcServiceError("invalid_request", "Unknown client")
         return client

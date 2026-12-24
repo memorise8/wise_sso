@@ -39,6 +39,7 @@ from wiseacct_sso.application.admin import Phase6AdminService
 from wiseacct_sso.application.auth import Phase5AuthService
 from wiseacct_sso.application.invitations import EmployeeInvitationService
 from wiseacct_sso.application.oidc import OidcService
+from wiseacct_sso.application.oidc_policy_resolver import OidcPolicyResolver
 from wiseacct_sso.application.phone_verification import PhoneVerification
 from wiseacct_sso.application.service_clients import ServiceClientAuth
 from wiseacct_sso.application.service_invitations import ServiceInvitationService
@@ -133,6 +134,7 @@ def create_app(
     phase6_services: Phase6Services | None = None,
     oidc_app: ASGIApp | None = None,
     oidc_rate_check: OidcRateCheck | None = None,
+    oidc_admin_read_rate_check: OidcRateCheck | None = None,
 ) -> FastAPI:
     if settings.oidc_enabled and oidc_app is None:
         raise ValueError("Enabled OIDC requires an initialized OIDC application")
@@ -197,7 +199,10 @@ def create_app(
     application.add_middleware(ExpressCorsMiddleware, allowed_origins=settings.cors_allowed_origins)
     if settings.oidc_enabled and oidc_app is not None:
         application.add_middleware(
-            OidcDispatchMiddleware, oidc_app=oidc_app, rate_check=oidc_rate_check
+            OidcDispatchMiddleware,
+            oidc_app=oidc_app,
+            rate_check=oidc_rate_check,
+            admin_read_rate_check=oidc_admin_read_rate_check,
         )
     application.add_middleware(
         SecurityHeadersMiddleware,
@@ -294,6 +299,7 @@ def create_runtime_app() -> FastAPI:
             database=runtime_database,
             passwords=AsyncPasswordHasher(),
             clients=OidcClientRegistry(settings.oidc_clients),
+            policy_resolver=OidcPolicyResolver(database=runtime_database),
             transactions=OidcAuthorizationTransactionStore(oidc_redis),
             provider_states=OidcProviderStateStore(oidc_redis),
             codes=OidcAuthorizationCodeStore(oidc_redis),
@@ -422,6 +428,9 @@ def create_runtime_app() -> FastAPI:
         phase6_services=phase6_services,
         oidc_app=oidc_app,
         oidc_rate_check=oidc_redis.rate_check if settings.oidc_enabled else None,
+        oidc_admin_read_rate_check=(
+            oidc_redis.admin_read_rate_check if settings.oidc_enabled else None
+        ),
     )
     application.state.database = None
     application.state.redis_store = None

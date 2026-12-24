@@ -735,9 +735,14 @@ async def test_provider_email_can_skip_code_or_offer_existing_login(
 
     monkeypatch.setattr(service, "_provider_states", SimpleNamespace(consume_for_provider=consume_state))
     monkeypatch.setattr(service, "_bound_transaction", bound_transaction)
-    monkeypatch.setattr(service, "_client", lambda _: SimpleNamespace(
-        allow_social_signup=True, required_roles=(SimpleNamespace(service_key="lab-customer", name="user"),)
-    ))
+
+    async def resolved_client(_: str) -> object:
+        return SimpleNamespace(
+            allow_social_signup=True,
+            required_roles=(SimpleNamespace(service_key="lab-customer", name="user"),),
+        )
+
+    monkeypatch.setattr(service, "_client", resolved_client)
     monkeypatch.setattr(service, "_write_failure_audit", audit)
     service._account_social_link_enabled = True
     monkeypatch.setattr(service, "_signup_mail", object())
