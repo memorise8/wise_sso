@@ -174,6 +174,7 @@ async function fetch(path, options = {}) {
       version: versions[client],
       policy,
       actorUserId: "admin-self",
+      twoPersonApproval: mode === "self",
       updatedAt: "2026-11-18T00:15:05Z",
     };
   } else if (suffix === "policy-changes") {
@@ -337,6 +338,20 @@ if (memberMode) {
       }
       await settle();
       assert.ok(calls.every((call) => call.method === "GET"));
+      assert.ok(cards()[0].textContent.includes("다른 관리자가 결정해야 합니다"));
+    } else if (mode === "self-single") {
+      assert.ok(!cards()[0].textContent.includes("다른 관리자가 결정해야 합니다"));
+      const control = findButton(cards()[0], "승인");
+      assert.equal(control.disabled, false);
+      control.fire("click");
+      await settle();
+      const posts = calls.filter((call) => call.method === "POST");
+      assert.equal(posts.length, 1);
+      assert.equal(
+        posts[0].path,
+        "/oauth2/admin/api/clients/service-a/policy-changes/service-a-own/decision"
+      );
+      assert.equal(posts[0].body.decision, "APPROVE");
     } else {
       assert.ok(["approve", "reject"].includes(mode));
       const control = findButton(

@@ -1,6 +1,7 @@
 """정책 변경 서비스의 권한 검사와 승인 절차를 검증합니다."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -114,7 +115,8 @@ async def test_request_records_snapshot_without_applying(rig: SimpleNamespace) -
 
 
 @pytest.mark.anyio
-async def test_self_approval_is_denied(rig: SimpleNamespace) -> None:
+async def test_self_approval_is_denied_with_two_person_approval(rig: SimpleNamespace) -> None:
+    rig.service._two_person_approval = True
     with pytest.raises(DomainError):
         await rig.service.decide(
             actor_id="requester",
@@ -125,6 +127,36 @@ async def test_self_approval_is_denied(rig: SimpleNamespace) -> None:
         )
     rig.apply_policy.assert_not_awaited()
     rig.insert_decision.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_requester_can_approve_own_change_by_default(rig: SimpleNamespace) -> None:
+    await rig.service.decide(
+        actor_id="requester",
+        client_id="gitlab",
+        request_id="request-1",
+        decision="APPROVE",
+        reason="승인",
+    )
+    rig.apply_policy.assert_awaited_once()
+    decision = rig.insert_decision.await_args
+    assert decision is not None
+    assert decision.kwargs["requester_id"] == decision.kwargs["decider_id"] == "requester"
+
+
+@pytest.mark.anyio
+async def test_current_reports_approval_mode(rig: SimpleNamespace) -> None:
+    @asynccontextmanager
+    async def connection() -> AsyncIterator[AsyncConnection]:
+        yield rig.connection
+
+    rig.database.connection = connection
+    rig.admin.authorize_admin = AsyncMock()
+    result = await rig.service.current(actor_id="requester", client_id="gitlab")
+    assert result["twoPersonApproval"] is False
+    rig.service._two_person_approval = True
+    result = await rig.service.current(actor_id="requester", client_id="gitlab")
+    assert result["twoPersonApproval"] is True
 
 
 @pytest.mark.anyio

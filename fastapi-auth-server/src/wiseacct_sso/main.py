@@ -289,7 +289,11 @@ def create_runtime_app() -> FastAPI:
         signup_origin=settings.oidc_public_origin or "",
         signup_role=signup_role,
     )
-    phase6_services = Phase6AdminService(database=runtime_database, tokens=token_codec)
+    phase6_services = Phase6AdminService(
+        database=runtime_database,
+        tokens=token_codec,
+        policy_two_person_approval=settings.oidc_policy_two_person_approval,
+    )
     oidc_app: ASGIApp | None = None
     oidc_redis = RuntimeOidcRedis(runtime_redis)
     if settings.oidc_enabled:

@@ -202,6 +202,45 @@ class AccessReviewService:
 
         return await self._database().transaction(database_only_transaction(work))
 
+    async def keep_pending(
+        self, *, actor_id: str, review_id: str, reason: str | None = None
+    ) -> dict[str, object]:
+        """Keep every undecided role at once; revocations stay one-by-one decisions."""
+
+        review_id = _identifier(review_id)
+        decision_reason = (
+            "미결정 항목 일괄 유지(변경 없음)" if reason is None else review_reason(reason)
+        )
+        now = utc_now_ms()
+
+        async def work(connection: AsyncConnection) -> dict[str, object]:
+            await self._admin._require_active_admin(connection, actor_id)
+            review = await store.lock_review(connection, review_id=review_id)
+            require_open_review(_field(review, "status"))
+            counts = await store.keep_pending(
+                connection,
+                review_id=review_id,
+                actor_id=actor_id,
+                reason=decision_reason,
+                now=now,
+            )
+            if counts["KEEP"] or counts["ALREADY_REMOVED"]:
+                await self._audit(
+                    connection,
+                    event_type="admin_access_review_pending_kept",
+                    actor_id=actor_id,
+                    review_id=review_id,
+                    reason=decision_reason,
+                    now=now,
+                    details={
+                        "keptCount": counts["KEEP"],
+                        "alreadyRemovedCount": counts["ALREADY_REMOVED"],
+                    },
+                )
+            return {"kept": counts["KEEP"], "alreadyRemoved": counts["ALREADY_REMOVED"]}
+
+        return await self._database().transaction(database_only_transaction(work))
+
     async def complete(self, *, actor_id: str, review_id: str, reason: str) -> dict[str, object]:
         review_id = _identifier(review_id)
         reason = review_reason(reason)

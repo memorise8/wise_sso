@@ -81,6 +81,7 @@ for (const [name, tag] of [
   ["title", "h3"], ["metadata", "p"], ["counts", "p"],
   ["filter", "select"], ["items", "div"], ["item-pager", "div"],
   ["complete", "button"], ["refresh", "button"],
+  ["keep-pending", "button"], ["services", "fieldset"],
 ]) {
   nodes.set(`[data-review-${name}]`, new Element(tag));
 }
@@ -92,10 +93,13 @@ const filter = nodes.get("[data-review-filter]");
 panel.append(...[...nodes.values()].filter((node) => node !== panel));
 filter.value = "";
 complete.dataset.reviewBlocked = "true";
+const keepPending = nodes.get("[data-review-keep-pending]");
+keepPending.dataset.reviewBlocked = "true";
+const services = nodes.get("[data-review-services]");
 
 const malicious = '<img src=x onerror="globalThis.reviewXss=1">';
 form.values = {
-  title: malicious, serviceKeys: "sso,gitlab", reasonCode: "정기 점검",
+  title: malicious, reasonCode: "정기 점검",
 };
 form.fields = Object.entries(form.values).map(([name, value]) => {
   const field = new Element("input");
@@ -109,6 +113,11 @@ const review = {
   id: "review-id", title: malicious, status: "OPEN",
   startedById: "admin-id", startedByEmail: "admin@example.invalid", startedAt: "2026-11-17T00:00:00+00:00",
   total: 1, counts: { PENDING: 1, KEEP: 0, REVOKE: 0, ALREADY_REMOVED: 0 },
+};
+const pendingItem = {
+  id: "item-2", userId: "target-2", userName: "second", userEmail: "second@example.invalid",
+  userType: "EMPLOYEE", userStatus: "ACTIVE", serviceKey: "sso", roleName: "viewer",
+  decision: "PENDING", decidedById: null, decidedAt: null, reasonCode: null,
 };
 const item = {
   id: "item-id", userId: "target-id", userName: malicious,
@@ -149,6 +158,15 @@ const context = vm.createContext({
   },
   fetch: async (path, options) => {
     const url = new URL(path, "https://example.invalid");
+    if (url.pathname === "/oauth2/admin/api/roles") {
+      calls.push({ suffix: "roles", method: "GET" });
+      const items = url.searchParams.get("page") === "1" ? [
+        { id: "r1", serviceKey: "sso", name: "admin" },
+        { id: "r2", serviceKey: "gitlab", name: "user" },
+        { id: "r3", serviceKey: malicious, name: "user" },
+      ] : [];
+      return { ok: true, status: 200, json: async () => ({ items, total: 3, page: 1, pageSize: 100 }) };
+    }
     const suffix = url.pathname.replace("/oauth2/admin/api/access-reviews", "");
     const method = options.method ?? "GET";
     const body = options.body ? JSON.parse(options.body) : null;
@@ -160,8 +178,9 @@ const context = vm.createContext({
       payload = { items: [review], page: 1, pageSize: 25, hasMore: false };
     } else if (suffix === "/review-id/items") {
       const selected = url.searchParams.get("decision");
+      const all = mode === "keep-pending" ? [item, pendingItem] : [item];
       payload = {
-        items: !selected || selected === item.decision ? [item] : [],
+        items: all.filter((entry) => !selected || selected === entry.decision),
         page: 1, pageSize: 25, hasMore: false,
       };
     } else if (suffix.endsWith("/decision")) {
@@ -179,6 +198,15 @@ const context = vm.createContext({
         };
       }
       payload = { decision: item.decision };
+    } else if (suffix.endsWith("/keep-pending")) {
+      for (const entry of [item, pendingItem]) {
+        if (entry.decision === "PENDING") {
+          entry.decision = "KEEP";
+          review.counts.PENDING -= 1;
+          review.counts.KEEP += 1;
+        }
+      }
+      payload = { kept: 1, alreadyRemoved: 0 };
     } else if (suffix.endsWith("/complete")) {
       review.status = "COMPLETED";
       review.completedById = mode === "different-completer" ? "other-admin-id" : "admin-id";
@@ -200,10 +228,24 @@ if (viewer) {
   assert.equal(nav.removed, true);
   assert.equal(calls.length, 0);
 } else {
+  if (mode === "keep-pending") {
+    review.total = 2;
+    review.counts.PENDING = 2;
+  }
+  form.fire("submit");
+  await settle();
+  assert.ok(!calls.some((call) => call.method === "POST"));
+  assert.match(nodes.get("[data-review-status]").textContent, /서비스를 하나 이상/);
+
+  nav.fire("click");
+  await settle();
+  const boxes = walk(services).filter((node) => node.tagName === "INPUT");
+  assert.deepEqual(boxes.map((box) => box.value), ["<img src=x onerror=\"globalThis.reviewXss=1\">", "gitlab", "sso"].sort());
+  for (const box of boxes) box.checked = box.value === "sso" || box.value === "gitlab";
   form.fire("submit");
   await settle();
   const start = calls.find((call) => call.method === "POST" && call.suffix === "");
-  assert.deepEqual(start.body.serviceKeys, ["sso", "gitlab"]);
+  assert.deepEqual(start.body.serviceKeys, ["gitlab", "sso"]);
   assert.equal(start.body.title, malicious);
   assert.equal(start.body.reasonCode, "정기 점검");
   assert.equal(start.headers["x-admin-csrf"], "synthetic-csrf");
@@ -216,6 +258,23 @@ if (viewer) {
   assert.ok(!metadata.includes("admin-id"));
   assert.equal(complete.disabled, true);
 
+  if (mode === "keep-pending") {
+    assert.equal(keepPending.disabled, false);
+    keepPending.fire("click");
+    await settle();
+    const bulk = calls.filter((call) => call.suffix.endsWith("/keep-pending"));
+    assert.equal(bulk.length, 1);
+    assert.equal(bulk[0].method, "POST");
+    assert.deepEqual(bulk[0].body, {});
+    assert.equal(bulk[0].headers["x-admin-csrf"], "synthetic-csrf");
+    assert.equal(confirmations, 1);
+    assert.match(nodes.get("[data-review-status]").textContent, /유지 1건/);
+    assert.equal(keepPending.disabled, true);
+    assert.equal(complete.disabled, false);
+    process.stdout.write(JSON.stringify({ mode, passed: true }));
+    process.exit(0);
+  }
+  assert.equal(keepPending.disabled, false);
   const label = mode === "KEEP" ? "유지" : "회수";
   const action = walk(nodes.get("[data-review-items]")).find(
     (node) => node.tagName === "BUTTON" && node.textContent === label

@@ -15,6 +15,7 @@ ROOT = Path(__file__).parents[2]
     [
         "record",
         "self",
+        "self-single",
         "approve",
         "reject",
         "viewer",

@@ -1,4 +1,7 @@
-"""서로 다른 관리자의 요청과 승인으로 서비스 접근 정책을 변경합니다."""
+"""관리자의 요청과 승인으로 서비스 접근 정책을 변경합니다.
+
+기본은 요청한 관리자 본인도 승인할 수 있고, 2인 승인을 켜면 다른 관리자만 승인합니다.
+"""
 
 from __future__ import annotations
 
@@ -40,10 +43,17 @@ def _version(row: dict[str, object], key: str) -> int:
 
 
 class OidcPolicyChangeService:
-    def __init__(self, *, admin: Phase6AdminService, client_ids: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        *,
+        admin: Phase6AdminService,
+        client_ids: tuple[str, ...],
+        two_person_approval: bool = False,
+    ) -> None:
         self._admin = admin
         self._database = admin._database
         self._client_ids = frozenset(client_ids)
+        self._two_person_approval = two_person_approval
 
     def _client(self, client_id: str) -> None:
         if client_id not in self._client_ids:
@@ -177,7 +187,8 @@ class OidcPolicyChangeService:
             if change.get("status") != "PENDING":
                 raise DomainError(409, "POLICY_REQUEST_RESOLVED", "이미 처리된 요청입니다.")
             requester = _string(change, "requestedById")
-            assert_other_approver(requester_id=requester, approver_id=actor_id)
+            if self._two_person_approval:
+                assert_other_approver(requester_id=requester, approver_id=actor_id)
             applied_version = None
             event_type: AdminAuditEventType = "admin_oidc_policy_rejected"
             if decision == "APPROVE":
@@ -251,6 +262,7 @@ class OidcPolicyChangeService:
             "updatedAt": row.get("updatedAt"),
             "updatedByEmail": row.get("updatedByEmail"),
             "actorUserId": actor_id,
+            "twoPersonApproval": self._two_person_approval,
         }
 
     async def history(

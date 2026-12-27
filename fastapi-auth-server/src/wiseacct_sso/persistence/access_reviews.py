@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import cast
 
-from sqlalchemy import Text, func, insert, literal, select, update
+from sqlalchemy import Text, case, func, insert, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from wiseacct_sso.domain.access_reviews import ItemDecision, review_page
@@ -165,6 +165,46 @@ async def record_decision(
     )
     if result.scalar_one_or_none() is None:
         raise DomainError(409, "ACCESS_REVIEW_ITEM_DECIDED", "이미 결정된 항목입니다.")
+
+
+async def keep_pending(
+    connection: AsyncConnection,
+    *,
+    review_id: str,
+    actor_id: str,
+    reason: str,
+    now: datetime,
+) -> dict[str, int]:
+    """Mark every undecided item KEEP, or ALREADY_REMOVED when its assignment is gone."""
+
+    assignment = (
+        select(UserRole.c.id)
+        .where(
+            UserRole.c.id == AccessReviewItem.c.userRoleId,
+            UserRole.c.userId == AccessReviewItem.c.userId,
+            UserRole.c.roleId == AccessReviewItem.c.roleId,
+        )
+        .exists()
+    )
+    result = await connection.execute(
+        update(AccessReviewItem)
+        .where(
+            AccessReviewItem.c.reviewId == review_id,
+            AccessReviewItem.c.decision == "PENDING",
+        )
+        .values(
+            decision=case((assignment, literal("KEEP")), else_=literal("ALREADY_REMOVED")),
+            decidedById=actor_id,
+            decidedAt=now,
+            reasonCode=reason,
+        )
+        .returning(AccessReviewItem.c.decision)
+    )
+    decisions = list(result.scalars().all())
+    return {
+        "KEEP": decisions.count("KEEP"),
+        "ALREADY_REMOVED": decisions.count("ALREADY_REMOVED"),
+    }
 
 
 async def complete_review(

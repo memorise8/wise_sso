@@ -180,3 +180,28 @@ Redis state, **do not restore the database during routine application
 rollback**: restoring would discard valid writes made after cutover. Database
 restore is a separate disaster-recovery action governed by the approved backup
 policy and evidence, not a normal version rollback step.
+
+### Service access policy approval and access reviews
+
+Service access policies live in the database once the
+`20261117010000_access_reviews`, `20261117020000_oidc_policy_changes` and
+`20261227010000_oidc_policy_single_approval` migrations are applied. Register
+them once with the new image **before** switching traffic, otherwise every OIDC
+authorization fails:
+
+```sh
+python -m wiseacct_sso.initialize_oidc_policies --actor-id <sso:admin user id> --reason "initial registration"
+```
+
+The command is idempotent; rerun it whenever a client is added to
+`OIDC_CLIENTS_JSON`.
+
+A policy change is always a request followed by an approval. By default the
+requesting administrator may approve it, so one active `sso:admin` is enough.
+Set `OIDC_POLICY_TWO_PERSON_APPROVAL=true` to require a different administrator
+again; no migration is needed to switch either way.
+
+Access reviews are started for the chosen services. Revocations are decided one
+by one; "keep all pending" records every remaining item as kept (or already
+removed when the assignment is gone) in one transaction and one
+`admin_access_review_pending_kept` audit event.

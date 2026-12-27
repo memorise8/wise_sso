@@ -15,6 +15,7 @@ CASES = [
     ("GET", "/review-id", None),
     ("GET", "/review-id/items", None),
     ("POST", "/review-id/items/item-id/decision", {"decision": "KEEP", "reasonCode": "계속 사용"}),
+    ("POST", "/review-id/keep-pending", {}),
     ("POST", "/review-id/complete", {"reasonCode": "확인 완료"}),
 ]
 
@@ -116,3 +117,36 @@ def test_keep_can_omit_reason_but_revoke_requires_it(
     assert response.status_code == 200
     assert len(calls) == 1
     assert calls[0]["reason"] is None
+
+
+def test_keep_pending_passes_optional_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = admin_rig()
+    calls: list[dict[str, object]] = []
+
+    class ReviewStub:
+        async def keep_pending(self, **kwargs: object) -> dict[str, object]:
+            calls.append(kwargs)
+            return {"kept": 2, "alreadyRemoved": 0}
+
+    monkeypatch.setattr(
+        rig.portal,
+        "access_review_service",
+        lambda: cast(AccessReviewService, ReviewStub()),
+        raising=False,
+    )
+    assert admin_login(rig).status_code == 303
+    headers = {"origin": ORIGIN, "x-admin-csrf": admin_csrf(rig)}
+    url = "/oauth2/admin/api/access-reviews/review-id/keep-pending"
+
+    assert rig.client.post(url, json={}, headers={"origin": ORIGIN}).status_code == 403
+    assert rig.client.post(url, json={"extra": 1}, headers=headers).status_code == 400
+    assert calls == []
+    response = rig.client.post(url, json={}, headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"kept": 2, "alreadyRemoved": 0}
+    response = rig.client.post(url, json={"reasonCode": "분기 점검"}, headers=headers)
+    assert response.status_code == 200
+    assert calls == [
+        {"actor_id": rig.identities.user.id, "review_id": "review-id", "reason": None},
+        {"actor_id": rig.identities.user.id, "review_id": "review-id", "reason": "분기 점검"},
+    ]
