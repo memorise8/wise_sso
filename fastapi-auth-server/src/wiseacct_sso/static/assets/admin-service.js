@@ -355,8 +355,15 @@
     message.textContent = "";
     root.append(
       node("p", `현재 버전 ${current.version} · 마지막 변경 ${kst(current.updatedAt)}`),
-      node("p", "요청한 관리자와 다른 관리자 한 명의 승인이 필요합니다.")
+      node("p", current.twoPersonApproval
+        ? "요청한 관리자와 다른 관리자 한 명의 승인이 필요합니다."
+        : "요청한 뒤 내용을 확인하고 승인하면 적용됩니다. 본인 요청도 승인할 수 있습니다.")
     );
+    const ownBlocked = (change) =>
+      current.twoPersonApproval && change.requestedById === current.actorUserId;
+    const waiting = current.twoPersonApproval
+      ? "다른 관리자의 승인을 기다립니다."
+      : "아래 요청 이력에서 승인하면 적용됩니다.";
     const form = node("form");
     form.className = "form-grid";
     const allTypes = input("모든 사용자 유형 허용", current.policy.allowedUserTypes === null, "checkbox");
@@ -414,7 +421,7 @@
         await api(path + "/policy-changes", "POST", { expectedVersion, proposed, reasonCode });
         page = 1;
         await load();
-        message.textContent = "변경을 요청했습니다. 다른 관리자의 승인을 기다립니다.";
+        message.textContent = `변경을 요청했습니다. ${waiting}`;
       });
     });
     root.append(form);
@@ -436,7 +443,7 @@
         });
         page = 1;
         await load();
-        message.textContent = "복원을 요청했습니다. 다른 관리자의 승인이 필요합니다.";
+        message.textContent = `복원을 요청했습니다. ${waiting}`;
       }));
     }
 
@@ -487,11 +494,11 @@
             if (decision === "APPROVE") document.dispatchEvent(new CustomEvent("admin-policy-applied"));
             message.textContent = `${label} 처리를 완료했습니다.`;
           });
-          control.disabled = change.requestedById === current.actorUserId
+          control.disabled = ownBlocked(change)
             || (decision === "APPROVE" && change.baseVersion !== current.version);
           card.append(control);
         }
-        if (change.requestedById === current.actorUserId) {
+        if (ownBlocked(change)) {
           card.append(node("p", "본인이 요청한 정책은 다른 관리자가 결정해야 합니다."));
         }
       }

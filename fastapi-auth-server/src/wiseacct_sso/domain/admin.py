@@ -32,6 +32,7 @@ type AdminAuditEventType = Literal[
     "admin_user_unlocked",
     "admin_access_review_started",
     "admin_access_review_item_decided",
+    "admin_access_review_pending_kept",
     "admin_access_review_completed",
     "admin_oidc_policy_initialized",
     "admin_oidc_policy_requested",

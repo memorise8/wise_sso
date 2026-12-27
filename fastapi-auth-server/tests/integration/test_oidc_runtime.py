@@ -1357,7 +1357,13 @@ async def test_approved_db_policy_gates_authorization_after_initial_registration
         ),
     )
     policies = Phase6AdminService(
-        database=lambda: database, tokens=None  # type: ignore[arg-type]
+        database=lambda: database,
+        tokens=None,  # type: ignore[arg-type]
+        policy_two_person_approval=True,
+    ).oidc_policy_change_service(client_ids=(client.client_id,))
+    single_admin_policies = Phase6AdminService(
+        database=lambda: database,
+        tokens=None,  # type: ignore[arg-type]
     ).oidc_policy_change_service(client_ids=(client.client_id,))
     now = utc_now_ms()
     admins = (f"policy-admin-a-{unique}", f"policy-admin-b-{unique}")
@@ -1416,7 +1422,8 @@ async def test_approved_db_policy_gates_authorization_after_initial_registration
         assert (first["initializedCount"], first["retainedCount"]) == (1, 0)
         assert isinstance(await begin(), AuthorizationStart)
 
-        # 3. A change needs a second administrator, then applies without a restart.
+        # 3. With two-person approval on, a change needs a second administrator,
+        #    then applies without a restart.
         proposed = EditableOidcPolicy.from_client(client).model_copy(
             update={
                 "required_roles": (
@@ -1458,6 +1465,29 @@ async def test_approved_db_policy_gates_authorization_after_initial_registration
         assert applied.redirect_uris == client.redirect_uris
         assert applied.client_secret_hash == client.client_secret_hash
 
+        # 3b. By default the requesting administrator may approve their own change;
+        #     the database no longer rejects requester == decider.
+        own = await single_admin_policies.request(
+            actor_id=admins[0],
+            client_id=client.client_id,
+            expected_version=2,
+            proposed=EditableOidcPolicy.from_client(applied).model_copy(
+                update={"sso_auto_login": not applied.sso_auto_login}
+            ),
+            reason="integration single-admin change",
+        )
+        decided = await single_admin_policies.decide(
+            actor_id=admins[0],
+            client_id=client.client_id,
+            request_id=str(own["id"]),
+            decision="APPROVE",
+            reason="integration self approval",
+        )
+        assert decided["status"] == "APPLIED"
+        assert (await service._client(client.client_id)).sso_auto_login is (
+            not applied.sso_auto_login
+        )
+
         # 4. Re-running the registration keeps the approved policy.
         again = await policies.initialize(
             actor_id=admins[0], clients=(client,), reason="integration re-run"
@@ -1468,4 +1498,99 @@ async def test_approved_db_policy_gates_authorization_after_initial_registration
         )
     finally:
         await redis.close()
+        await database.close()
+
+
+async def test_access_review_keeps_all_pending_items_against_postgres() -> None:
+    """Bulk keep marks a removed assignment ALREADY_REMOVED and lets the review complete."""
+    database = Database(DATABASE_URL)
+    unique = uuid4().hex
+    service_key = f"review-{unique[:12]}"
+    now = utc_now_ms()
+    admin_id = f"review-admin-{unique}"
+    members = (f"review-member-a-{unique}", f"review-member-b-{unique}")
+    role_id = f"review-role-{unique}"
+    try:
+        async with database.engine.begin() as connection:
+            admin_role = await connection.scalar(
+                select(Role.c.id).where(Role.c.serviceKey == "sso", Role.c.name == "admin")
+            )
+            if admin_role is None:
+                admin_role = f"review-sso-admin-{unique}"
+                await connection.execute(
+                    insert(Role).values(id=admin_role, serviceKey="sso", name="admin")
+                )
+            await connection.execute(
+                insert(Role).values(id=role_id, serviceKey=service_key, name="user")
+            )
+            for user_id in (admin_id, *members):
+                await connection.execute(
+                    insert(User).values(
+                        id=user_id,
+                        email=f"{user_id}@integration.invalid",
+                        name="Review User",
+                        userType="EMPLOYEE",
+                        status=UserStatus.ACTIVE,
+                        emailVerified=True,
+                        createdAt=now,
+                        updatedAt=now,
+                    )
+                )
+            await connection.execute(
+                insert(UserRole).values(id=f"ur-{admin_id}", userId=admin_id, roleId=admin_role)
+            )
+            for user_id in members:
+                await connection.execute(
+                    insert(UserRole).values(id=f"ur-{user_id}", userId=user_id, roleId=role_id)
+                )
+
+        reviews = Phase6AdminService(
+            database=lambda: database,
+            tokens=None,  # type: ignore[arg-type]
+        ).access_review_service()
+        review = await reviews.start(
+            actor_id=admin_id,
+            title="integration review",
+            reason="integration",
+            service_keys=(service_key,),
+        )
+        assert review["total"] == 2
+        with pytest.raises(DomainError) as not_ready:
+            await reviews.complete(
+                actor_id=admin_id, review_id=str(review["id"]), reason="too early"
+            )
+        assert not_ready.value.code == "ACCESS_REVIEW_NOT_READY"
+
+        # One assignment disappears after the snapshot was taken.
+        async with database.engine.begin() as connection:
+            await connection.execute(delete(UserRole).where(UserRole.c.id == f"ur-{members[1]}"))
+
+        kept = await reviews.keep_pending(actor_id=admin_id, review_id=str(review["id"]))
+        assert kept == {"kept": 1, "alreadyRemoved": 1}
+        again = await reviews.keep_pending(actor_id=admin_id, review_id=str(review["id"]))
+        assert again == {"kept": 0, "alreadyRemoved": 0}
+
+        items = await reviews.items(actor_id=admin_id, review_id=str(review["id"]))
+        decided = {
+            item["userId"]: (item["decision"], item["decidedById"], item["reasonCode"])
+            for item in items["items"]  # type: ignore[attr-defined]
+        }
+        assert decided == {
+            members[0]: ("KEEP", admin_id, "미결정 항목 일괄 유지(변경 없음)"),
+            members[1]: ("ALREADY_REMOVED", admin_id, "미결정 항목 일괄 유지(변경 없음)"),
+        }
+        async with database.engine.connect() as connection:
+            still_assigned = await connection.scalar(
+                select(func.count()).select_from(UserRole).where(UserRole.c.roleId == role_id)
+            )
+        assert still_assigned == 1
+
+        completed = await reviews.complete(
+            actor_id=admin_id, review_id=str(review["id"]), reason="integration done"
+        )
+        assert completed["status"] == "COMPLETED"
+        with pytest.raises(DomainError) as closed:
+            await reviews.keep_pending(actor_id=admin_id, review_id=str(review["id"]))
+        assert closed.value.code == "ACCESS_REVIEW_CLOSED"
+    finally:
         await database.close()

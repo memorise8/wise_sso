@@ -30,6 +30,12 @@ class StartReviewBody(ReviewReasonBody):
     )
 
 
+class KeepPendingBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason_code: str | None = Field(default=None, alias="reasonCode", min_length=1, max_length=128)
+
+
 class DecideReviewBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -114,6 +120,14 @@ def register_access_review_routes(api: FastAPI, *, services: Phase6Services, act
             item_id=item_id,
             decision=body.decision,
             reason=body.reason_code,
+        )
+        return _response(result)
+
+    @api.post("/access-reviews/{review_id}/keep-pending", include_in_schema=False)
+    async def keep_pending(request: Request, review_id: str, body: KeepPendingBody) -> JSONResponse:
+        actor_id = await actor(request)
+        result = await services.access_review_service().keep_pending(
+            actor_id=actor_id, review_id=review_id, reason=body.reason_code
         )
         return _response(result)
 

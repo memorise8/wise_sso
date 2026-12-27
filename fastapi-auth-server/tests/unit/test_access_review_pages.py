@@ -11,5 +11,5 @@ def test_access_review_navigation_is_admin_only(viewer: bool) -> None:
     response = rig.client.get("/oauth2/admin/dashboard")
     assert response.status_code == 200
     assert ('data-nav="reviews"' in response.text) is (not viewer)
-    assert "/assets/admin-access-reviews.js?v=20261117-f6-review-ux" in response.text
+    assert "/assets/admin-access-reviews.js?v=20261227-f6-bulk-keep" in response.text
     assert response.headers["cache-control"] == "no-store"

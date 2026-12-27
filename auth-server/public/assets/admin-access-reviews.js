@@ -22,6 +22,8 @@
   const rows = panel.querySelector("[data-review-items]");
   const itemPager = panel.querySelector("[data-review-item-pager]");
   const complete = panel.querySelector("[data-review-complete]");
+  const keepPending = panel.querySelector("[data-review-keep-pending]");
+  const services = panel.querySelector("[data-review-services]");
   const csrf = document.querySelector('meta[name="admin-session-csrf"]').content;
   const clock = new Intl.DateTimeFormat("ko-KR", {
     timeZone: "Asia/Seoul",
@@ -45,6 +47,7 @@
   let reviewPage = 1;
   let itemPage = 1;
   let selected = null;
+  let servicesLoaded = false;
 
   function element(tag, text) {
     const node = document.createElement(tag);
@@ -95,8 +98,8 @@
     controls();
     status.textContent = "처리 중입니다.";
     try {
-      await work();
-      status.textContent = "";
+      const note = await work();
+      status.textContent = typeof note === "string" ? note : "";
     } catch (error) {
       if (error.status === 409 && selected) {
         try { await loadDetail(); } catch {}
@@ -127,7 +130,39 @@
     }
   }
 
+  async function loadServices() {
+    if (servicesLoaded) return;
+    const keys = new Set();
+    for (let page = 1, seen = 0; page <= 20; page += 1) {
+      const response = await fetch(`/oauth2/admin/api/roles?page=${page}&pageSize=100`, {
+        credentials: "same-origin", cache: "no-store",
+      });
+      if (!response.ok) throw new Error("서비스 목록을 불러오지 못했습니다.");
+      const result = await response.json();
+      for (const role of result.items) keys.add(role.serviceKey);
+      seen += result.items.length;
+      if (!result.items.length || seen >= result.total) break;
+    }
+    for (const key of [...keys].sort()) {
+      const label = element("label");
+      const box = element("input");
+      box.type = "checkbox";
+      box.value = key;
+      box.dataset.reviewService = "";
+      label.append(box, element("span", ` ${key}`));
+      services.append(label);
+    }
+    servicesLoaded = true;
+  }
+
+  function selectedServices() {
+    return [...services.querySelectorAll("input")]
+      .filter((box) => "reviewService" in box.dataset && box.checked)
+      .map((box) => box.value);
+  }
+
   async function loadList() {
+    await loadServices();
     const result = await api(`?page=${reviewPage}&pageSize=25`);
     if (!result.items.length && reviewPage > 1) {
       reviewPage -= 1;
@@ -242,6 +277,9 @@
     complete.dataset.reviewBlocked = String(
       review.status !== "OPEN" || review.counts.PENDING > 0
     );
+    keepPending.dataset.reviewBlocked = String(
+      review.status !== "OPEN" || !(review.counts.PENDING > 0)
+    );
     await loadItems(review);
     controls();
   }
@@ -250,10 +288,11 @@
     event.preventDefault();
     if (busy) return;
     const data = new FormData(startForm);
-    const raw = String(data.get("serviceKeys") ?? "").trim();
-    const serviceKeys = raw
-      ? raw.split(",").map((value) => value.trim()).filter(Boolean)
-      : null;
+    const serviceKeys = selectedServices();
+    if (!serviceKeys.length) {
+      status.textContent = "점검할 서비스를 하나 이상 고르세요.";
+      return;
+    }
     const payload = {
       title: String(data.get("title") ?? "").trim(),
       reasonCode: String(data.get("reasonCode") ?? "").trim(),
@@ -274,6 +313,13 @@
   filter.addEventListener("change", () => void run(async () => {
     itemPage = 1;
     await loadDetail();
+  }));
+  keepPending.addEventListener("click", () => void run(async () => {
+    if (!window.confirm("미결정 항목을 모두 「유지」로 기록합니다. 역할은 바뀌지 않습니다. 계속할까요?")) return;
+    const result = await api(`/${encodeURIComponent(selected)}/keep-pending`, "POST", {});
+    await loadDetail();
+    return `유지 ${result.kept}건` +
+      (result.alreadyRemoved ? ` · 이미 제거됨 ${result.alreadyRemoved}건` : "") + "을 기록했습니다.";
   }));
   complete.addEventListener("click", () => void run(async () => {
     const reason = window.prompt("점검 완료 사유를 입력하세요.")?.trim();

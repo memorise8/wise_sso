@@ -88,9 +88,16 @@ class RevokeSessionsResult:
 class Phase6AdminService:
     """Keep each Express mutation and its success audit in one DB transaction."""
 
-    def __init__(self, *, database: DatabaseProvider, tokens: JwtTokenCodec) -> None:
+    def __init__(
+        self,
+        *,
+        database: DatabaseProvider,
+        tokens: JwtTokenCodec,
+        policy_two_person_approval: bool = False,
+    ) -> None:
         self._database = database
         self._tokens = tokens
+        self._policy_two_person_approval = policy_two_person_approval
         self._directory = AdminDirectoryStore()
         self._audit_query = AdminAuditQueryStore()
         self._mutations = AdminMutationStore()
@@ -101,7 +108,11 @@ class Phase6AdminService:
         return AccessReviewService(admin=self)
 
     def oidc_policy_change_service(self, *, client_ids: tuple[str, ...]) -> OidcPolicyChangeService:
-        return OidcPolicyChangeService(admin=self, client_ids=client_ids)
+        return OidcPolicyChangeService(
+            admin=self,
+            client_ids=client_ids,
+            two_person_approval=self._policy_two_person_approval,
+        )
 
     async def authenticate_admin(self, access_token: str, *, route: str, method: str) -> str:
         """Validate access-token kind/signature, then authorize its subject from the DB."""

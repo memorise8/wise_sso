@@ -22,6 +22,7 @@ const detailAuditEventLabels = new Map([
   ["admin_authorization_failure", "관리자 권한 확인 실패"],
   ["admin_access_review_started", "권한 점검 시작"],
   ["admin_access_review_item_decided", "권한 점검 항목 결정"],
+  ["admin_access_review_pending_kept", "권한 점검 미결정 일괄 유지"],
   ["admin_access_review_completed", "권한 점검 완료"],
   ["admin_audit_logs_exported", "감사 로그 CSV 내보내기"],
   ["external_account_extended", "외부 계정 연장"],

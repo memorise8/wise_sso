@@ -10,7 +10,9 @@ import pytest
 ROOT = Path(__file__).parents[2]
 
 
-@pytest.mark.parametrize("mode", ["viewer", "KEEP", "REVOKE", "conflict", "different-completer"])
+@pytest.mark.parametrize(
+    "mode", ["viewer", "KEEP", "REVOKE", "conflict", "different-completer", "keep-pending"]
+)
 def test_access_review_ui(mode: str) -> None:
     node = shutil.which("node")
     if node is None:

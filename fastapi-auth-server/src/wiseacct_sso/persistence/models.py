@@ -559,10 +559,6 @@ OidcPolicyDecision = Table(
         ("\"decision\" IN ('APPROVE', 'REJECT')"),
         name="OidcPolicyDecision_decision_check",
     ),
-    CheckConstraint(
-        ('"requestedById" <> "decidedById"'),
-        name="OidcPolicyDecision_two_person_check",
-    ),
     ForeignKeyConstraint(
         ["requestId", "requestedById"],
         ["OidcPolicyChange.id", "OidcPolicyChange.requestedById"],

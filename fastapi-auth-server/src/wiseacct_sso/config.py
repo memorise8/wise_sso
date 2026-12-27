@@ -516,6 +516,10 @@ class Settings(BaseSettings):
     account_social_link_enabled: bool = Field(
         default=False, validation_alias="ACCOUNT_SOCIAL_LINK_ENABLED"
     )
+    # False lets the requesting administrator approve their own access policy change.
+    oidc_policy_two_person_approval: bool = Field(
+        default=False, validation_alias="OIDC_POLICY_TWO_PERSON_APPROVAL"
+    )
     phone_sens: SensSmsSettings | None = Field(
         default=None, validation_alias="PHONE_SENS_JSON", repr=False
     )
