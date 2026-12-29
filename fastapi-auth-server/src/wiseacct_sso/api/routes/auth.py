@@ -108,6 +108,7 @@ class _Credentials(BaseModel):
 class RegisterBody(_Credentials):
     model_config = ConfigDict(extra="ignore")
     name: str | None = Field(default=None, min_length=1)
+    browser_signup: bool = Field(default=False, alias="browserSignup")
 
 
 class LoginBody(_Credentials):
@@ -339,7 +340,10 @@ def build_auth_router() -> APIRouter:
     ) -> ExpressJsonResponse:
         try:
             await services.register(
-                RegisterInput(email=body.email, password=body.password, name=body.name),
+                RegisterInput(
+                    email=body.email, password=body.password, name=body.name,
+                    browser_signup=body.browser_signup,
+                ),
                 audit_context(request),
             )
         except DomainError as error:

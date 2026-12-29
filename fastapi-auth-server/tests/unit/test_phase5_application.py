@@ -950,15 +950,17 @@ async def test_oauth_provider_error_audits_before_generic_error(
 
 
 @pytest.mark.anyio
-async def test_lab_registration_rejects_existing_verified_email(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("browser_signup", [False, True])
+async def test_signup_rejects_existing_verified_email(
+    monkeypatch: pytest.MonkeyPatch, browser_signup: bool,
 ) -> None:
     class Passwords:
         async def hash_password(self, password: str) -> str:
             return "test-hash"
 
     auth = service([], passwords=Passwords())
-    auth._signup_phone = cast(PhoneVerification, object())
+    if not browser_signup:
+        auth._signup_phone = cast(PhoneVerification, object())
 
     async def find_existing(*args: object, **kwargs: object) -> CurrentUserRecord:
         return CurrentUserRecord(
@@ -966,12 +968,18 @@ async def test_lab_registration_rejects_existing_verified_email(
         )
 
     monkeypatch.setattr(auth._users, "find_by_email", find_existing)
-    with pytest.raises(DomainError, match="이미 가입한 이메일입니다") as error:
+    with pytest.raises(DomainError) as error:
         await auth.register(
-            RegisterInput(email="existing@example.test", password="Strong-password99", name="Test"),
+            RegisterInput(
+                email="existing@example.test", password="Strong-password99", name="Test",
+                browser_signup=browser_signup,
+            ),
             CONTEXT,
         )
     assert error.value.status_code == 409
+    assert error.value.code == "EMAIL_ALREADY_REGISTERED"
+    if browser_signup:
+        assert "기존 계정으로 로그인해 주세요" in str(error.value)
 
 
 @pytest.mark.anyio

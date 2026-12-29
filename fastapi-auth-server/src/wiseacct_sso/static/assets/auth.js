@@ -367,7 +367,8 @@ document.querySelector("[data-form='signup']")?.addEventListener("submit", (even
     await submitJson("/auth/register", {
       email: values.email,
       password: values.password,
-      name: values.name
+      name: values.name,
+      browserSignup: true
     });
     signupEmail = values.email.trim();
     if (await sendSignupEmailCode()) {
@@ -392,8 +393,15 @@ signupEmailForm?.addEventListener("submit", (event) => {
       window.location.assign(result.redirectUrl);
       return;
     }
-    signupEmailForm.hidden = true;
-    setNotice("success", "이메일 인증을 완료했습니다. 로그인해 주세요.");
+    const signupPage = signupEmailForm.closest("[data-page='signup']");
+    const complete = signupPage.querySelector("[data-signup-complete]");
+    signupEmailForm.reset();
+    signupEmail = undefined;
+    signupEmailChallenge = undefined;
+    for (const child of signupPage.children) {
+      child.hidden = child !== complete;
+    }
+    complete.querySelector("h1").focus();
   });
 });
 

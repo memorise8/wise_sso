@@ -137,6 +137,7 @@ class LoginInput:
 @dataclass(frozen=True, slots=True)
 class RegisterInput(LoginInput):
     name: str | None
+    browser_signup: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +309,13 @@ class Phase5AuthService:
         async def mutate(connection: AsyncConnection) -> tuple[str, str | None]:
             existing = await self._users.find_by_email(connection, email=email)
             if existing is not None:
+                if input.browser_signup and (
+                    existing.email_verified or existing.status is PersistenceUserStatus.ACTIVE
+                ):
+                    raise DomainError(
+                        409, "EMAIL_ALREADY_REGISTERED",
+                        "이미 가입된 이메일입니다. 기존 계정으로 로그인해 주세요.",
+                    )
                 if self._signup_phone is not None and existing.email_verified:
                     raise DomainError(409, "EMAIL_ALREADY_REGISTERED", "! 이미 가입한 이메일입니다")
                 credential = await self._password_store.find_credential_by_email(
