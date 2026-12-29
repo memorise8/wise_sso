@@ -1287,7 +1287,7 @@ async def test_social_signup_on_existing_email_links_only_after_signing_in() -> 
         pending_link = await service.phone_link_for_login(
             start.transaction_id, start.browser_binding, link.cookie
         )
-        assert pending_link is True
+        assert pending_link == f"{owner_email[:2]}***@{owner_email.rsplit('@', 1)[1]}"
 
         # 2. Signing in to the owner account links Google to the same subject.
         linked_context = OidcRequestContext(None, None, phone_link_token=link.cookie)

@@ -92,7 +92,9 @@ def build_system_router(
             social_entry = None
             if request.url.path == "/signup" and social_signup_enabled:
                 social_entry = "/oauth2/signup"
-            elif request.url.path in {"/", "/login"} and social_signup_enabled and lab_customer_origin:
+            elif (
+                request.url.path in {"/", "/login"} and social_signup_enabled and lab_customer_origin
+            ):
                 social_entry = "/oauth2/portal/login"
             if social_entry:
                 for provider in ("google", "naver", "kakao"):

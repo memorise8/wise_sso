@@ -43,6 +43,16 @@ class PhoneAlreadyRegistered(PhoneVerificationError):
         self.owner_user_id = owner_user_id
 
 
+def mask_email(email: str | None) -> str | None:
+    if not email:
+        return None
+    local, separator, domain = email.rpartition("@")
+    if not separator or not local or not domain:
+        return None
+    visible = local[: min(2, len(local) - 1)]
+    return f"{visible}***@{domain}"
+
+
 def normalize_phone(value: str) -> str:
     compact = value.strip().replace("-", "").replace(" ", "")
     if re.fullmatch(r"010[0-9]{8}", compact):

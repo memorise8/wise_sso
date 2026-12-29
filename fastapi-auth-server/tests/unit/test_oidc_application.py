@@ -762,6 +762,8 @@ async def test_provider_email_can_skip_code_or_offer_existing_login(
         assert blocked.value.offer_link is (owner is not None)
         assert blocked.value.proof_token is not None
         assert email not in blocked.value.description
+        masked = f"{email[:2]}***@{email.rsplit('@', 1)[1]}"
+        assert masked in blocked.value.description
         if owner:
             assert any(b'"owner_id": "owner"' in record for record in records.values())
     else:

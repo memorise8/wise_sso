@@ -188,7 +188,7 @@ def create_app(
             )
             return response
         if phone_required:
-            if identity.get("phone_verified") is not True:
+            if identity.get("phone_number_verified") is not True:
                 account = html.escape(config.issuer, quote=True) + "/oauth2/account#phone"
                 return page(
                     "휴대폰 인증이 필요합니다",

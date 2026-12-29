@@ -270,14 +270,14 @@ def test_phone_required_service_checks_live_verified_status(rp):
     assert denied.status_code == 403
     assert "/oauth2/account#phone" in denied.text
 
-    app.state.phone_claim["phone_verified"] = True
+    app.state.phone_claim["phone_number_verified"] = True
     allowed = client.get("/phone-required")
     assert allowed.status_code == 200
     assert "이 서비스에 접근할 수 있습니다" in allowed.text
     assert allowed.headers["cache-control"] == "no-store"
 
-    app.state.phone_claim["phone_verified"] = False
+    app.state.phone_claim["phone_number_verified"] = False
     assert client.get("/phone-required").status_code == 403
-    app.state.phone_claim["phone_verified"] = "true"
+    app.state.phone_claim["phone_number_verified"] = "true"
     assert client.get("/phone-required").status_code == 403
     assert sum(request.url.path == "/oauth2/userinfo" for request in calls) == 5

@@ -191,7 +191,7 @@ the client's `allowSocialSignup`. Its verified email requirements and the
 existing-account sign-in requirement for duplicate emails continue to apply.
 
 A service that requires phone verification for an action can read
-`phone_verified` from its access token's `GET /oauth2/userinfo` response. Wise
+`phone_number_verified` from its access token's `GET /oauth2/userinfo` response. Wise
 SSO includes this boolean for customer accounts on social-signup clients when phone verification
 is configured. It reads the current registration and never returns the number.
 The service should keep the pending action in its own session, direct the user

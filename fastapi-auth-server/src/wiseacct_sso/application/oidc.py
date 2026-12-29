@@ -24,6 +24,7 @@ from wiseacct_sso.application.phone_verification import (
     PhoneAlreadyRegistered,
     PhoneVerification,
     PhoneView,
+    mask_email,
 )
 from wiseacct_sso.domain.auth import (
     PasswordAuthFailure,
@@ -182,6 +183,7 @@ class _PendingPhoneLink(TypedDict):
     # "email" offers come from a signup email that already belongs to an account.
     kind: NotRequired[Literal["phone", "email"]]
     email: NotRequired[str]
+    target: NotRequired[str | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,14 +292,15 @@ class OidcServiceError(Exception):
 class SocialEmailDuplicate(OidcServiceError):
     """Social signup used an email that already belongs to an account."""
 
-    def __init__(self, *, offer_link: bool) -> None:
+    def __init__(self, masked_email: str | None, *, offer_link: bool) -> None:
+        shown = f" ({masked_email})" if masked_email else ""
         if offer_link:
             description = (
-                "이미 가입된 이메일입니다. 기존 계정으로 로그인하면 "
+                f"이미 가입된 이메일입니다{shown}. 기존 계정으로 로그인하면 "
                 "방금 사용한 소셜 계정이 이 계정에 연결됩니다."
             )
         else:
-            description = "이미 가입된 이메일입니다. 기존 계정으로 로그인해 주세요."
+            description = f"이미 가입된 이메일입니다{shown}. 기존 계정으로 로그인해 주세요."
         super().__init__("social_email_registered", description, status_code=409)
         self.offer_link = offer_link
         self.proof_token: str | None = None
@@ -1160,6 +1163,7 @@ class OidcService:
         if found is None:
             return
         owner_id, linkable = found
+        masked = mask_email(email)
         redis_provider = self._redis
         offer_link = linkable and self._account_social_link_enabled and redis_provider is not None
         if offer_link and redis_provider is not None:
@@ -1168,6 +1172,7 @@ class OidcService:
                 "owner_id": owner_id,
                 "number_tag": "",
                 "email": email,
+                "target": masked,
                 "client_id": transaction.client_id,
                 "binding": (
                     None
@@ -1195,7 +1200,7 @@ class OidcService:
             context=context,
             provider=profile.provider,
         )
-        error = SocialEmailDuplicate(offer_link=offer_link)
+        error = SocialEmailDuplicate(masked, offer_link=offer_link)
         error.proof_token = token
         raise error
 
@@ -1229,13 +1234,17 @@ class OidcService:
 
     async def phone_link_for_login(
         self, transaction_id: str, browser_binding: str, cookie: str
-    ) -> bool:
+    ) -> str | None:
+        """Return the masked target account ("" if unknown) when a link waits for login."""
+
         try:
             transaction = await self._bound_transaction(transaction_id, browser_binding)
             pending = await self._pending_phone_link(cookie)
         except OidcServiceError:
-            return False
-        return pending is not None and await self._phone_link_matches(cookie, pending, transaction)
+            return None
+        if pending is None or not await self._phone_link_matches(cookie, pending, transaction):
+            return None
+        return (pending.get("target") or "") if pending.get("kind") == "email" else ""
 
     @staticmethod
     def _account_link_notice_key(user_id: str) -> bytes:
@@ -1513,7 +1522,7 @@ class OidcService:
         except SocialProviderAlreadyLinked:
             raise self._social_provider_already_linked(profile.provider) from None
         except SocialEmailAlreadyRegistered:
-            raise SocialEmailDuplicate(offer_link=False) from None
+            raise SocialEmailDuplicate(mask_email(email), offer_link=False) from None
         except (IntegrityError, SocialSignupConflict):
             raise OidcServiceError("invalid_request", "가입 요청을 다시 시작해 주세요.") from None
         if enrollment is None:

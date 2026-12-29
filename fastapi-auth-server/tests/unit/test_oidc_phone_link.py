@@ -83,7 +83,9 @@ async def test_complete_phone_link_checks_account_browser_and_current_phone(
     ("required", "user_type", "allowed"),
     [(True, "CUSTOMER", False), (False, "CUSTOMER", False), (True, "EMPLOYEE", True)],
 )
-async def test_customer_phone_cannot_be_removed_regardless_of_signup_policy(required, user_type, allowed) -> None:
+async def test_customer_phone_cannot_be_removed_regardless_of_signup_policy(
+    required, user_type, allowed
+) -> None:
     from wiseacct_sso.application.oidc import OidcServiceError
 
     service = object.__new__(OidcService)
@@ -191,7 +193,9 @@ async def test_email_duplicate_link_requires_matching_authenticated_account(
     service._signup_role_for_client = AsyncMock()
     service._identities = Mock(
         email_owner_for_social_signup=AsyncMock(return_value=(email_owner, True)),
-        link_social_provider_status=AsyncMock(return_value="linked" if can_link else "provider_taken"),
+        link_social_provider_status=AsyncMock(
+            return_value="linked" if can_link else "provider_taken"
+        ),
     )
     service._create_audit = AsyncMock()
     connection = Mock(begin_nested=_savepoint)
