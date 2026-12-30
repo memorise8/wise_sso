@@ -21,8 +21,11 @@ name: wise-sso-mac
 
 x-sso: &sso
   image: ${SSO_IMAGE:?set SSO_IMAGE, for example wiseacct-sso-fastapi:cutover-76db0ec}
+  # format: raw keeps "$" as is: client secret hashes ($argon2id$...) would
+  # otherwise be treated as variables and silently emptied.
   env_file:
-    - ${SSO_MAC_SECRETS:?set SSO_MAC_SECRETS}/prod-fastapi.env
+    - path: ${SSO_MAC_SECRETS:?set SSO_MAC_SECRETS}/prod-fastapi.env
+      format: raw
   restart: unless-stopped
   depends_on:
     postgres:
@@ -35,7 +38,8 @@ services:
     image: postgres:16-alpine
     restart: unless-stopped
     env_file:
-      - ${SSO_MAC_SECRETS:?set SSO_MAC_SECRETS}/postgres.env
+      - path: ${SSO_MAC_SECRETS:?set SSO_MAC_SECRETS}/postgres.env
+        format: raw
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -92,7 +96,8 @@ services:
     profiles: [tunnel]
     command: ["tunnel", "--no-autoupdate", "run"]
     env_file:
-      - ${SSO_MAC_SECRETS:?set SSO_MAC_SECRETS}/tunnel.env
+      - path: ${SSO_MAC_SECRETS:?set SSO_MAC_SECRETS}/tunnel.env
+        format: raw
     restart: unless-stopped
     depends_on:
       sso:
