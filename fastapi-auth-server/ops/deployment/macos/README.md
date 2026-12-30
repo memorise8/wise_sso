@@ -18,7 +18,14 @@ compose의 서비스 이름이 `postgres`, `redis`라서 운영 env의 `DATABASE
 역할을 비밀번호 해시째 옮기므로, 앱 계정 비밀번호를 열어 볼 필요도 없습니다.
 
 ## 0. 맥 준비 (한 번)
-- Docker 실행 환경은 OrbStack을 권합니다. 맥 로그인 때 자동으로 시작되게 설정합니다.
+- Docker 실행 환경은 Colima를 씁니다(무료, SSH만으로 관리). OrbStack은 회사 사용이 유료입니다.
+  ```sh
+  brew install colima docker docker-compose docker-buildx
+  # ~/.docker/config.json 에 "cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"]
+  colima start --arch aarch64 --vm-type vz --cpu 4 --memory 8 --disk 60
+  brew services start colima          # 로그인 때 자동 시작
+  sudo pmset -a autorestart 1         # 정전 뒤 자동 켜짐 (+ 자동 로그인)
+  ```
 - 잠자기를 끄고, 정전 뒤 자동으로 켜지게 하고, 자동 업데이트 재부팅을 끕니다.
 - **FileVault를 켜 두었다면** 재부팅 뒤 사람이 잠금을 풀어야 서버가 뜹니다. 정전 기간에 원격 재부팅이 필요할 수 있으면 미리 정합니다.
 - 저장소를 받습니다(GitHub 또는 GitLab).
@@ -44,6 +51,7 @@ compose의 서비스 이름이 `postgres`, `redis`라서 운영 env의 `DATABASE
 - 우분투의 `~wiseacct/sso-deploy/secure/prod-fastapi.env`를 scp로 맥의 `~/sso-mac/secure/prod-fastapi.env`로 복사하고, 권한을 0600으로 둡니다.
 - **바꿀 값은 하나뿐입니다:** `TRUSTED_PROXY_IPS=10.231.240.10` (맥 cloudflared 주소)
 - 토큰 서명 키와 휴대폰 번호 암호화 키를 포함해, 나머지 값은 절대 바꾸지 않습니다.
+- compose는 env 파일을 `format: raw`로 읽습니다. 클라이언트 비밀 해시의 `$`가 변수로 해석되지 않게 하기 위해서이니 지우지 않습니다.
 - 채팅이나 문서에 값을 붙이지 않습니다.
 
 ## 3. 리허설 (운영 영향 없음)
