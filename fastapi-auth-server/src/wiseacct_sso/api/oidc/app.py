@@ -908,7 +908,8 @@ def build_oidc_app(
         )
 
     async def render_account(
-        request: Request, *, message: str = "", status: int = 200, code_error: bool = False
+        request: Request, *, message: str = "", status: int = 200, code_error: bool = False,
+        duplicate_phone: bool = False,
     ) -> Response:
         from_phone_notice = request.query_params.get("notice") == "1"
         if account_service is None:
@@ -972,7 +973,8 @@ def build_oidc_app(
                 phone_view = phone
                 phone_section = _phone_section(
                     phone_csrf, phone, message=message, code_error=code_error,
-                    phone_required=account.phone_required,
+                    phone_removal_blocked=account.phone_removal_blocked,
+                    duplicate_phone=duplicate_phone,
                 )
         welcome_note = ""
         continue_form = ""
@@ -1083,7 +1085,9 @@ def build_oidc_app(
             return _account_error_page(title, error.description, error.status_code)
         except PhoneVerificationError as error:
             return await render_account(
-                request, message=str(error), status=error.status, code_error=action == "verify"
+                request, message=str(error), status=error.status,
+                code_error=action == "verify" and not isinstance(error, PhoneAlreadyRegistered),
+                duplicate_phone=isinstance(error, PhoneAlreadyRegistered),
             )
         destination = (
             "/oauth2/account?notice=1#phone-notice" if from_phone_notice else "/oauth2/account#phone"
@@ -1250,8 +1254,10 @@ def build_oidc_app(
             payload["email"] = result.email
         if result.name is not None:
             payload["name"] = result.name
+        if result.phone_verified is not None:
+            payload["phone_number_verified"] = result.phone_verified
         payload.update(account_claims(result.account_type, result.account_expires_at))
-        return JSONResponse(payload)
+        return JSONResponse(payload, headers={"cache-control": "no-store"})
 
     if (portal_service is None) != (admin_services is None):
         raise ValueError("Both admin portal services are required")
@@ -1862,7 +1868,7 @@ def _phone_notice_page(
 
 def _phone_section(
     csrf: str, view: PhoneView, *, message: str = "", code_error: bool = False,
-    now: int | None = None, phone_required: bool = False,
+    now: int | None = None, phone_removal_blocked: bool = False, duplicate_phone: bool = False,
 ) -> str:
     now = int(time.time()) if now is None else now
     form_url = "/oauth2/account/phone"
@@ -1891,6 +1897,11 @@ def _phone_section(
     if message:
         content.append(
             f'<p class="attention" role="alert" id="phone-message">{html.escape(message)}</p>'
+        )
+    if duplicate_phone:
+        content.append(
+            '<p><a href="/oauth2/account/login">'
+            "번호가 등록된 다른 계정으로 로그인</a></p>"
         )
     if view.registered and view.verified_at:
         content.append(
@@ -1945,11 +1956,12 @@ def _phone_section(
         )
     else:
         content.append(send)
-    if view.registered and phone_required:
+    if view.registered and phone_removal_blocked:
         content.append(
-            '<p class="panel-lead">휴대전화 번호는 필수입니다. 새 번호를 인증해 변경해 주세요.</p>'
+            '<p class="panel-lead">등록 번호는 삭제할 수 없습니다. '
+            "새 번호를 인증해 변경해 주세요.</p>"
         )
-    if view.registered and view.verified_at and not phone_required:
+    if view.registered and view.verified_at and not phone_removal_blocked:
         content.extend((
             '<details class="account-phone-delete"><summary>등록 번호 삭제</summary>',
             '<p class="panel-lead">등록한 번호와 마지막 인증 시각을 삭제할까요?</p>',

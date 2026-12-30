@@ -137,6 +137,7 @@ class LoginInput:
 @dataclass(frozen=True, slots=True)
 class RegisterInput(LoginInput):
     name: str | None
+    browser_signup: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +309,13 @@ class Phase5AuthService:
         async def mutate(connection: AsyncConnection) -> tuple[str, str | None]:
             existing = await self._users.find_by_email(connection, email=email)
             if existing is not None:
+                if input.browser_signup and (
+                    existing.email_verified or existing.status is PersistenceUserStatus.ACTIVE
+                ):
+                    raise DomainError(
+                        409, "EMAIL_ALREADY_REGISTERED",
+                        "이미 가입된 이메일입니다. 기존 계정으로 로그인해 주세요.",
+                    )
                 if self._signup_phone is not None and existing.email_verified:
                     raise DomainError(409, "EMAIL_ALREADY_REGISTERED", "! 이미 가입한 이메일입니다")
                 credential = await self._password_store.find_credential_by_email(
@@ -685,8 +693,7 @@ class Phase5AuthService:
                         raise InvalidVerificationTokenError
                 signup_role = self._signup_role
                 if (
-                    verified_number is not None
-                    and signup_role.service_key == "lab-customer"
+                    signup_role.service_key == "lab-customer"
                     and domain_record.handoff is not None
                 ):
                     client = self._client_for_handoff(domain_record.handoff)
@@ -698,7 +705,7 @@ class Phase5AuthService:
                     token_id=domain_record.token_id,
                     user_id=domain_record.user_id,
                     used_at=now,
-                    **({"default_role": signup_role} if verified_number is not None else {}),
+                    **({"default_role": signup_role} if signup_role != DEFAULT_ROLE else {}),
                 )
                 if activated is not None and phone is not None and verified_number is not None:
                     await phone.save_verified(connection, activated, verified_number)

@@ -762,6 +762,8 @@ async def test_provider_email_can_skip_code_or_offer_existing_login(
         assert blocked.value.offer_link is (owner is not None)
         assert blocked.value.proof_token is not None
         assert email not in blocked.value.description
+        masked = f"{email[:2]}***@{email.rsplit('@', 1)[1]}"
+        assert masked in blocked.value.description
         if owner:
             assert any(b'"owner_id": "owner"' in record for record in records.values())
     else:
@@ -769,3 +771,42 @@ async def test_provider_email_can_skip_code_or_offer_existing_login(
         assert isinstance(result, SocialSignupRequired)
         assert result.email == email
         assert bool(result.verified_email_token) == trust
+
+
+@pytest.mark.anyio
+async def test_userinfo_reads_customer_phone_verification_on_each_request(monkeypatch) -> None:
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from wiseacct_sso.infrastructure.oidc_tokens import StoredOidcAccessToken
+
+    class ReadableAccess(FakeAccessTokens):
+        async def get(self, token: str) -> StoredOidcAccessToken:
+            return StoredOidcAccessToken(
+                "fantra-oidc", "user-1", ("openid",), 2_000_000_000_000
+            )
+
+    service, _, _, _ = build_fake_oidc_service(access=ReadableAccess())
+    service._clients = OidcClientRegistry((OidcClientPolicy.model_validate({
+        "clientId": "fantra-oidc",
+        "clientSecretHash": DUMMY_PASSWORD_HASH,
+        "redirectUris": ["https://fantra.example.test/auth/callback"],
+        "allowedUserTypes": ["CUSTOMER"],
+        "requiredRoles": [{"serviceKey": "fantra", "name": "user"}],
+        "groupsServiceKeys": ["fantra"],
+        "allowSocialSignup": True,
+    }),))
+    user = replace(_user(), user_type="CUSTOMER", roles=(RoleAssignment("fantra", "user"),))
+    service._identities = cast(OidcIdentityStore, FakeIdentities(user))
+    monkeypatch.setattr(service, "_phone_verification", object())
+    connection = SimpleNamespace(scalar=AsyncMock(side_effect=[None, object(), None]))
+
+    @asynccontextmanager
+    async def begin():
+        yield connection
+
+    service._database = lambda: cast(Database, SimpleNamespace(engine=SimpleNamespace(begin=begin)))
+    assert (await service.userinfo("token")).phone_verified is False
+    assert (await service.userinfo("token")).phone_verified is True
+    assert (await service.userinfo("token")).phone_verified is False

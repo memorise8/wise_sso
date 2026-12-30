@@ -1525,7 +1525,7 @@ async def test_fantra_browser_signup_returns_one_use_legacy_pkce_handoff() -> No
         "allow_social_signup": True,
         "redirect_uris": (FANTRA_CALLBACK,),
     }),))
-    rig.service._signup_phone_required = True
+    rig.service._signup_phone_required = False
     rig.service._redis = lambda: cast(RedisStateStore, rig.redis)
     rig.identities.user = replace(rig.identities.user, user_type="CUSTOMER")
 
@@ -1595,3 +1595,28 @@ async def test_lab_browser_signup_starts_customer_oidc_login_after_signup() -> N
     assert rig.authorize("lab-customer", redirect_uri=callback).headers["location"].startswith(
         "/oauth2/login?"
     )
+
+
+@pytest.mark.anyio
+async def test_optional_phone_signup_does_not_allow_customer_to_remove_registered_phone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from wiseacct_sso.application.oidc import OidcServiceError
+
+    rig = Rig()
+    service = rig.service
+    service._signup_phone_required = False
+    service._redis = lambda: cast(RedisStateStore, rig.redis)
+    user = replace(rig.identities.user, user_type="CUSTOMER")
+    phone_remove = AsyncMock()
+    monkeypatch.setattr(service, "_phone_verification", type("Phone", (), {"remove": phone_remove})())
+    monkeypatch.setattr(service, "_account_session", AsyncMock())
+    monkeypatch.setattr(service, "_account_user", AsyncMock(return_value=user))
+
+    with pytest.raises(OidcServiceError, match="등록 번호는 삭제할 수 없습니다") as denied:
+        await service.account_phone("session", action="remove")
+
+    assert denied.value.status_code == 403
+    phone_remove.assert_not_awaited()

@@ -7,11 +7,9 @@ from wiseacct_sso.application.phone_verification import (
     PhoneAlreadyRegistered,
     PhoneVerification,
     PhoneVerificationError,
-    mask_email,
 )
 from wiseacct_sso.domain.users import UserType
 from wiseacct_sso.infrastructure.redis import RedisStateStore
-from wiseacct_sso.persistence.models import UserStatus
 
 
 def _redis() -> AsyncMock:
@@ -203,27 +201,17 @@ def test_verified_customer_phone_blocks_other_customer_before_write() -> None:
     async def run() -> None:
         phone = PhoneVerification("ab" * 32)
         connection = AsyncMock()
-        connection.scalar.side_effect = [UserType.CUSTOMER, "credential"]
+        connection.scalar.return_value = UserType.CUSTOMER
         query_result = Mock()
         query_result.scalars.return_value.all.return_value = ["other-customer"]
-        owner = Mock()
-        owner.one_or_none.return_value = Mock(
-            email="customer@example.test", emailVerified=True, status=UserStatus.ACTIVE,
-        )
-        providers = Mock()
-        providers.scalars.return_value.all.return_value = ["kakao", "kakao", "other"]
-        connection.execute.side_effect = [Mock(), query_result, owner, providers]
+        connection.execute.side_effect = [Mock(), query_result]
 
         with pytest.raises(PhoneAlreadyRegistered) as result:
             await phone.save_verified(connection, "signup", "010-0000-0003")
 
         assert result.value.owner_user_id == "other-customer"
-        assert "cu***@example.test" in str(result.value)
-        assert "기존 로그인 방법 비밀번호, 카카오" in str(result.value)
-        assert "customer@example.test" not in str(result.value)
-        lock, lookup, owner_query, provider_query = connection.execute.await_args_list
-        assert "other-customer" in owner_query.args[0].compile().params.values()
-        assert "other-customer" in provider_query.args[0].compile().params.values()
+        assert str(result.value) == "이미 다른 계정에 등록된 휴대전화 번호입니다."
+        lock, lookup = connection.execute.await_args_list
         assert "pg_advisory_xact_lock" in str(lock.args[0])
         query = lookup.args[0]
         assert '"User"."userType"' in str(query)
@@ -268,18 +256,10 @@ def test_verified_customer_phone_saves_tag_after_lock_and_lookup() -> None:
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    ("email", "masked"),
-    [
-        ("hong@example.test", "ho***@example.test"),
-        ("ab@example.test", "a***@example.test"),
-        ("a@example.test", "***@example.test"),
-        (None, None),
-        ("invalid", None),
-    ],
-)
-def test_mask_duplicate_account_email(email: str | None, masked: str | None) -> None:
-    assert mask_email(email) == masked
+def test_duplicate_number_error_keeps_owner_out_of_the_message() -> None:
+    duplicate = PhoneAlreadyRegistered("internal-owner-id")
+    assert duplicate.owner_user_id == "internal-owner-id"
+    assert str(duplicate) == "이미 다른 계정에 등록된 휴대전화 번호입니다."
 
 
 @pytest.mark.parametrize(("limit", "previous_count", "allowed"), [
