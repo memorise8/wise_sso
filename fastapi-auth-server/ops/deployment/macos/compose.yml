@@ -1,0 +1,111 @@
+# Wise SSO on a Mac mini (Apple Silicon) while the Ubuntu hosts are offline.
+#
+# Service names keep the production connection strings valid:
+#   DATABASE_URL=postgresql://auth_fastapi_app:...@postgres:5432/auth_db
+#   REDIS_URL=redis://redis:6379/0
+# so the production env file is used unchanged except TRUSTED_PROXY_IPS
+# (set it to the cloudflared address, SSO_MAC_TUNNEL_IP, default 10.231.240.10).
+# Change SSO_MAC_SUBNET and SSO_MAC_TUNNEL_IP together if the subnet overlaps a local network.
+#
+# Secrets stay outside the repository in $SSO_MAC_SECRETS (mode 700):
+#   prod-fastapi.env   copy of the production SSO env file (0600)
+#   postgres.env       POSTGRES_PASSWORD=<new random value> (0600)
+#   tunnel.env         TUNNEL_TOKEN=<token of the Mac tunnel> (0600)
+#
+# Rehearsal: start without the tunnel profile.
+#   docker compose -f compose.yml up -d postgres redis sso sweeper
+# Cutover: add the tunnel.
+#   docker compose -f compose.yml --profile tunnel up -d
+
+name: wise-sso-mac
+
+x-sso: &sso
+  image: ${SSO_IMAGE:?set SSO_IMAGE, for example wiseacct-sso-fastapi:cutover-76db0ec}
+  env_file:
+    - ${SSO_MAC_SECRETS:?set SSO_MAC_SECRETS}/prod-fastapi.env
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file:
+      - ${SSO_MAC_SECRETS:?set SSO_MAC_SECRETS}/postgres.env
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      sso:
+        aliases: [postgres]
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "no"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      sso:
+        aliases: [redis]
+
+  sso:
+    <<: *sso
+    ports:
+      - "127.0.0.1:4002:4001"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4001/readyz', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks:
+      sso:
+        aliases: [sso]
+
+  # Replaces the Ubuntu cron entry that ran every 10 minutes.
+  sweeper:
+    <<: *sso
+    command:
+      - sh
+      - -c
+      - "while true; do python -m wiseacct_sso.ops.expire_external_accounts || true; sleep 600; done"
+    networks:
+      sso: {}
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0
+    profiles: [tunnel]
+    command: ["tunnel", "--no-autoupdate", "run"]
+    env_file:
+      - ${SSO_MAC_SECRETS:?set SSO_MAC_SECRETS}/tunnel.env
+    restart: unless-stopped
+    depends_on:
+      sso:
+        condition: service_healthy
+    networks:
+      sso:
+        ipv4_address: ${SSO_MAC_TUNNEL_IP:-10.231.240.10}
+
+volumes:
+  pgdata:
+
+networks:
+  sso:
+    ipam:
+      config:
+        - subnet: ${SSO_MAC_SUBNET:-10.231.240.0/24}
